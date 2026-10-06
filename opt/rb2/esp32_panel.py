@@ -14496,7 +14496,7 @@ async function ld2Post(url, btn, okText) {
 
     if (!r.ok || (j && j.ok === false)) {
       alert(
-        "Commande refusée: " + url + "\\n" +
+        "Commande refusée: " + url + "\n" +
         ((j && (j.error || j.message)) || ("HTTP " + r.status))
       );
       return null;
@@ -14508,7 +14508,7 @@ async function ld2Post(url, btn, okText) {
     return j || {ok: true};
 
   } catch(e) {
-    alert("Erreur commande: " + url + "\\n" + e);
+    alert("Erreur commande: " + url + "\n" + e);
     return null;
 
   } finally {
@@ -14516,7 +14516,67 @@ async function ld2Post(url, btn, okText) {
   }
 }
 
-function ld2DownloadPng(btn) {
+// Sauvegarde la carte SLAM en cours (/slam_save_map). Renvoie true si OK.
+// Le texte du bouton est géré ici (pas ld2Post) : la sauvegarde prend 10-30 s.
+async function ld2SlamSaveNow(btn, busyText) {
+  const old = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = busyText || "SAUVEG…";
+  }
+
+  try {
+    const r = await fetch("/slam_save_map", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: "{}",
+      cache: "no-store"
+    });
+    let j = null;
+    try { j = await r.json(); } catch(e) {}
+
+    if (!r.ok || !j || j.ok !== true) {
+      alert("Sauvegarde de la carte échouée\n" +
+        ((j && (j.error || j.save_stderr)) || ("HTTP " + r.status)));
+      return false;
+    }
+    return true;
+
+  } catch(e) {
+    alert("Erreur sauvegarde carte\n" + e);
+    return false;
+
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+}
+
+// TÉLÉCH. PNG : SLAM actif -> sauvegarde la carte actuelle puis la télécharge ;
+// SLAM arrêté -> prévient de la date de la dernière carte sauvegardée.
+async function ld2DownloadPng(btn) {
+  if (ld2SlamActive) {
+    if (!(await ld2SlamSaveNow(btn, "SAUVEG…"))) return;
+  } else {
+    let info = null;
+    try {
+      const r = await fetch("/slam_last_map_info", {cache: "no-store"});
+      info = await r.json();
+    } catch(e) {}
+
+    if (info && info.exists === false) {
+      alert("Aucune carte sauvegardée.\n\nDÉMARRER le SLAM, faire rouler RB2, puis TÉLÉCH. PNG.");
+      return;
+    }
+    if (info && info.exists) {
+      if (!confirm("SLAM arrêté : pas de nouvelle carte.\n\n" +
+          "Dernière carte sauvegardée : " + info.saved_at + "\n(" + info.name + ")\n\n" +
+          "La télécharger quand même ?")) return;
+    }
+  }
+
   ld2Flash(btn, "PNG...", 900);
   window.location.href = "/slam_download_png";
 }
@@ -14618,6 +14678,14 @@ async function ld2SlamStart(btn) {
 }
 
 async function ld2SlamStop(btn) {
+  // La carte en mémoire est perdue à l'arrêt : on la sauvegarde d'abord.
+  if (ld2SlamActive) {
+    if (!(await ld2SlamSaveNow(btn, "SAUVEG…")) &&
+        !confirm("La carte n'a pas pu être sauvegardée.\nArrêter le SLAM quand même (carte perdue) ?")) {
+      return;
+    }
+  }
+
   const j = await ld2Post("/slam_stop", btn, "ARRÊTÉ");
   if (!j) return;
 
@@ -14665,7 +14733,7 @@ async function ld2Retour(btn) {
     return;
   }
 
-  if (!confirm("Démarrer RETOUR sur la dernière trace ?\\n\\nGardez STOP à portée.")) return;
+  if (!confirm("Démarrer RETOUR sur la dernière trace ?\n\nGardez STOP à portée.")) return;
 
   await ld2Post("/trace_return_forward_start", btn, "RETOUR");
 }
@@ -14708,7 +14776,7 @@ async function ld2OdoRefresh() {
 }
 
 async function ld2OdoReset() {
-  if (!confirm("Remettre le trajet à zéro ?\\n(le total cumulatif n'est pas affecté)")) return;
+  if (!confirm("Remettre le trajet à zéro ?\n(le total cumulatif n'est pas affecté)")) return;
 
   try {
     await fetch("/odometre_trip_reset", { method: "POST", cache: "no-store" });
@@ -17068,6 +17136,47 @@ def slam_save_map():
     })
 
 
+def _rb2_last_map_png():
+    """Dernière carte PNG sauvegardée (marqueur, sinon la plus récente), ou None."""
+    from pathlib import Path
+
+    map_dir = Path("/home/rj/rb2_maps")
+    for marker in (map_dir / "rb2_last_map_png.txt", Path("/tmp/rb2_last_map_png.txt")):
+        try:
+            if marker.exists():
+                candidate = Path(marker.read_text(encoding="utf-8").strip())
+                if candidate.exists() and candidate.suffix.lower() == ".png":
+                    return candidate
+        except Exception:
+            pass
+
+    candidates = sorted(
+        map_dir.glob("*.png"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    ) if map_dir.exists() else []
+    return candidates[0] if candidates else None
+
+
+@app.route("/slam_last_map_info", methods=["GET"])
+def slam_last_map_info():
+    """Nom et date de la carte que TÉLÉCH. PNG enverrait."""
+    import time
+
+    png = _rb2_last_map_png()
+    if png is None:
+        return jsonify({"ok": True, "exists": False})
+
+    mtime = png.stat().st_mtime
+    return jsonify({
+        "ok": True,
+        "exists": True,
+        "name": png.name,
+        "saved_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)),
+        "age_s": int(time.time() - mtime),
+    })
+
+
 @app.route("/slam_download_png", methods=["GET"])
 def slam_download_png():
     from pathlib import Path
@@ -17077,27 +17186,7 @@ def slam_download_png():
     marker_perm = map_dir / "rb2_last_map_png.txt"
     marker_tmp = Path("/tmp/rb2_last_map_png.txt")
 
-    png = None
-    for marker in (marker_perm, marker_tmp):
-        try:
-            if marker.exists():
-                marker_text = marker.read_text(encoding="utf-8").strip()
-                if marker_text:
-                    candidate = Path(marker_text)
-                    if candidate.exists() and candidate.suffix.lower() == ".png":
-                        png = candidate
-                        break
-        except Exception:
-            pass
-
-    if png is None:
-        candidates = sorted(
-            map_dir.glob("*.png"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        ) if map_dir.exists() else []
-        if candidates:
-            png = candidates[0]
+    png = _rb2_last_map_png()
 
     if png is None or not png.exists():
         return jsonify({
