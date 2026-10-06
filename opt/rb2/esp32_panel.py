@@ -14395,6 +14395,16 @@ LIDAR_DRIVE2_BARS_CSS = r"""
         border-color: #ff5555 !important;
       }
 
+      .ld2-btn.ld2-slam-on {
+        background: #12a443 !important;
+        border-color: #66ff99 !important;
+      }
+
+      .ld2-btn.ld2-slam-starting {
+        background: #b58900 !important;
+        border-color: #ffd75e !important;
+      }
+
       .ld2-btn.ld2-okflash {
         outline: 2px solid #66ff99;
       }
@@ -14419,10 +14429,10 @@ LIDAR_DRIVE2_BARS_HTML = r"""
         <div class="ld2-bars" id="ld2Bars">
           <div class="ld2-row slam">
             <div class="ld2-label">SLAM / CARTE</div>
-            <button class="ld2-btn ld2-green"  onclick="ld2Post('/slam_start', this, 'DÉMARRÉ')">DÉMARRER</button>
+            <button class="ld2-btn ld2-green"  id="ld2SlamStartBtn" onclick="ld2SlamStart(this)">DÉMARRER</button>
             <button class="ld2-btn ld2-blue"   onclick="ld2Post('/slam_save_map', this, 'SAUVÉ')">SAUVEG.</button>
             <button class="ld2-btn ld2-purple" onclick="ld2DownloadPng(this)">TÉLÉCH. PNG</button>
-            <button class="ld2-btn ld2-brown"  onclick="ld2Post('/slam_stop', this, 'ARRÊTÉ')">ARRÊTER</button>
+            <button class="ld2-btn ld2-brown"  onclick="ld2SlamStop(this)">ARRÊTER</button>
             <button class="ld2-btn ld2-orange" onclick="ld2Post('/zero_photo', this, 'PHOTO OK')">PHOTO</button>
             <button class="ld2-btn ld2-gray"   onclick="ld2Post('/zero_video_toggle', this, 'VIDÉO OK')">VIDÉO</button>
             <button class="ld2-btn ld2-green"  onclick="ld2Recup(this)">RÉCUP</button>
@@ -14516,6 +14526,107 @@ function ld2Recup(btn) {
   return false;
 }
 
+// === SLAM / CARTE : le bouton DÉMARRER affiche l'état réel ===
+// /slam_start rend la main tout de suite (démarrage en arrière-plan, ~15 s),
+// donc on suit /slam_status : DÉMARRER (arrêté) -> SLAM EN COURS… -> SLAM ACTIF.
+// /slam_status interroge ROS (~3 s) : une seule requête à la fois, poll lent
+// au repos, plus rapide pendant un démarrage.
+const LD2_SLAM_POLL_MS = 5000;
+const LD2_SLAM_POLL_FAST_MS = 2000;
+const LD2_SLAM_START_TIMEOUT_MS = 90000;
+let ld2SlamStartingSince = 0;
+let ld2SlamActive = false;
+let ld2SlamBusy = false;
+let ld2SlamTimer = null;
+
+function ld2SlamPaint(state, title) {
+  const btn = document.getElementById("ld2SlamStartBtn");
+  if (!btn) return;
+
+  const labels = {
+    active: "SLAM ACTIF",
+    starting: "SLAM EN COURS…",
+    stopped: "DÉMARRER",
+    failed: "ÉCHEC SLAM",
+    unknown: "SLAM ?"
+  };
+
+  btn.textContent = labels[state] || "SLAM ?";
+  btn.title = title || "";
+  btn.classList.toggle("ld2-slam-on", state === "active");
+  btn.classList.toggle("ld2-slam-starting", state === "starting");
+}
+
+function ld2SlamSchedule(ms) {
+  clearTimeout(ld2SlamTimer);
+  ld2SlamTimer = setTimeout(ld2SlamRefresh, ms);
+}
+
+async function ld2SlamRefresh() {
+  if (ld2SlamBusy) return;
+  ld2SlamBusy = true;
+
+  try {
+    const r = await fetch("/slam_status", {cache: "no-store"});
+    const j = await r.json();
+    ld2SlamActive = !!(j && j.slam_ready);
+
+    if (ld2SlamActive) {
+      ld2SlamStartingSince = 0;
+      ld2SlamPaint("active", "SLAM prêt : slam_toolbox actif et /map publiée");
+    } else if (ld2SlamStartingSince) {
+      if (Date.now() - ld2SlamStartingSince > LD2_SLAM_START_TIMEOUT_MS) {
+        ld2SlamStartingSince = 0;
+        ld2SlamPaint("failed",
+          "Le SLAM n'est pas devenu actif en 90 s (lifecycle : " +
+          ((j && j.lifecycle) || "?") + "). Voir /tmp/rb2_slam_start_bg.log");
+      } else {
+        ld2SlamPaint("starting", "Démarrage en cours, lifecycle : " + ((j && j.lifecycle) || "?"));
+      }
+    } else {
+      const btn = document.getElementById("ld2SlamStartBtn");
+      // ÉCHEC SLAM reste affiché jusqu'au prochain clic ou démarrage réel.
+      if (!(btn && btn.textContent === "ÉCHEC SLAM")) {
+        ld2SlamPaint("stopped", "SLAM arrêté");
+      }
+    }
+  } catch(e) {
+    ld2SlamPaint("unknown", "Statut SLAM inaccessible");
+  } finally {
+    ld2SlamBusy = false;
+    ld2SlamSchedule(ld2SlamStartingSince ? LD2_SLAM_POLL_FAST_MS : LD2_SLAM_POLL_MS);
+  }
+}
+
+async function ld2SlamStart(btn) {
+  if (ld2SlamActive) {
+    ld2Flash(btn, "DÉJÀ ACTIF", 1000);
+    return;
+  }
+  if (ld2SlamStartingSince) return;
+
+  // Peindre AVANT ld2Post : son flash restaure le texte d'avant au bout d'1 s.
+  ld2SlamPaint("starting", "Démarrage lancé");
+  const j = await ld2Post("/slam_start", btn, "SLAM EN COURS…");
+  if (!j) {
+    ld2SlamPaint("stopped", "Démarrage refusé");
+    return;
+  }
+
+  ld2SlamStartingSince = Date.now();
+  ld2SlamSchedule(LD2_SLAM_POLL_FAST_MS);
+}
+
+async function ld2SlamStop(btn) {
+  const j = await ld2Post("/slam_stop", btn, "ARRÊTÉ");
+  if (!j) return;
+
+  ld2SlamStartingSince = 0;
+  ld2SlamActive = false;
+  ld2SlamPaint("stopped", "SLAM arrêté");
+  ld2SlamSchedule(1500);
+}
+
 async function ld2RefreshTrace() {
   const btn = document.getElementById("ld2TraceStateBtn");
   if (!btn) return;
@@ -14562,6 +14673,7 @@ async function ld2Retour(btn) {
 document.addEventListener("DOMContentLoaded", function() {
   ld2RefreshTrace();
   setInterval(ld2RefreshTrace, 1500);
+  ld2SlamRefresh();
 });
 
 // === RB2 LIDAR_DRIVE2 : compteur de distance parcourue (serveur) ===
