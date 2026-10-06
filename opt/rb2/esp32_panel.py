@@ -14628,9 +14628,10 @@ async function ld2Post(url, btn, okText) {
   }
 }
 
-// Sauvegarde la carte SLAM en cours (/slam_save_map). Renvoie true si OK.
+// Sauvegarde la carte SLAM en cours (/slam_save_map).
+// Renvoie {ok, error}. quiet=true : pas d'alerte, l'appelant décide.
 // Le texte du bouton est géré ici (pas ld2Post) : la sauvegarde prend 10-30 s.
-async function ld2SlamSaveNow(btn, busyText) {
+async function ld2SlamSaveNow(btn, busyText, quiet) {
   const old = btn ? btn.textContent : "";
   if (btn) {
     btn.disabled = true;
@@ -14648,15 +14649,15 @@ async function ld2SlamSaveNow(btn, busyText) {
     try { j = await r.json(); } catch(e) {}
 
     if (!r.ok || !j || j.ok !== true) {
-      alert("Sauvegarde de la carte échouée\n" +
-        ((j && (j.error || j.save_stderr)) || ("HTTP " + r.status)));
-      return false;
+      const error = (j && (j.error || j.save_stderr)) || ("HTTP " + r.status);
+      if (!quiet) alert("Sauvegarde de la carte échouée\n" + error);
+      return {ok: false, error: String(error).trim()};
     }
-    return true;
+    return {ok: true, error: ""};
 
   } catch(e) {
-    alert("Erreur sauvegarde carte\n" + e);
-    return false;
+    if (!quiet) alert("Erreur sauvegarde carte\n" + e);
+    return {ok: false, error: String(e)};
 
   } finally {
     if (btn) {
@@ -14666,12 +14667,13 @@ async function ld2SlamSaveNow(btn, busyText) {
   }
 }
 
-// TÉLÉCH. PNG : SLAM actif -> sauvegarde la carte actuelle puis la télécharge ;
-// SLAM arrêté -> prévient de la date de la dernière carte sauvegardée.
+// TÉLÉCH. PNG : tente TOUJOURS de sauvegarder la carte actuelle d'abord (sans
+// se fier à ld2SlamActive : /slam_status peut expirer sous la charge du SLAM et
+// faire croire à tort que le SLAM est arrêté). Si la sauvegarde échoue, prévient
+// de la date de la dernière carte sauvegardée.
 async function ld2DownloadPng(btn) {
-  if (ld2SlamActive) {
-    if (!(await ld2SlamSaveNow(btn, "SAUVEG…"))) return;
-  } else {
+  const save = await ld2SlamSaveNow(btn, "SAUVEG…", true);
+  if (!save.ok) {
     let info = null;
     try {
       const r = await fetch("/slam_last_map_info", {cache: "no-store"});
@@ -14683,7 +14685,7 @@ async function ld2DownloadPng(btn) {
       return;
     }
     if (info && info.exists) {
-      if (!confirm("SLAM arrêté : pas de nouvelle carte.\n\n" +
+      if (!confirm("Pas de nouvelle carte (" + save.error + ").\n\n" +
           "Dernière carte sauvegardée : " + info.saved_at + "\n(" + info.name + ")\n\n" +
           "La télécharger quand même ?")) return;
     }
@@ -14741,6 +14743,12 @@ async function ld2SlamRefresh() {
   try {
     const r = await fetch("/slam_status", {cache: "no-store"});
     const j = await r.json();
+    // Commande ros2 expirée (124) : réponse non fiable, on garde l'état affiché.
+    if (j && (j.lifecycle_returncode === 124 || j.topics_returncode === 124)) {
+      const btn = document.getElementById("ld2SlamStartBtn");
+      if (btn) btn.title = "Statut SLAM lent (ROS occupé), état précédent conservé";
+      return;
+    }
     ld2SlamActive = !!(j && j.slam_ready);
 
     if (ld2SlamActive) {
@@ -14790,12 +14798,13 @@ async function ld2SlamStart(btn) {
 }
 
 async function ld2SlamStop(btn) {
-  // La carte en mémoire est perdue à l'arrêt : on la sauvegarde d'abord.
-  if (ld2SlamActive) {
-    if (!(await ld2SlamSaveNow(btn, "SAUVEG…")) &&
-        !confirm("La carte n'a pas pu être sauvegardée.\nArrêter le SLAM quand même (carte perdue) ?")) {
-      return;
-    }
+  // La carte en mémoire est perdue à l'arrêt : on la sauvegarde d'abord,
+  // TOUJOURS (même raison que TÉLÉCH. PNG : ne pas se fier à ld2SlamActive).
+  const save = await ld2SlamSaveNow(btn, "SAUVEG…", true);
+  if (!save.ok &&
+      !confirm("La carte n'a pas pu être sauvegardée :\n" + save.error +
+               "\n\nArrêter le SLAM quand même (carte perdue) ?")) {
+    return;
   }
 
   const j = await ld2Post("/slam_stop", btn, "ARRÊTÉ");
@@ -16526,29 +16535,42 @@ def rb2_ros_cmd(cmd, timeout=8):
     """Exécute une commande ROS 2 sans jamais faire planter Flask.
     Retourne toujours un objet compatible subprocess.CompletedProcess.
     """
+    import os
+    import signal
     import subprocess
+    args = [
+        "bash",
+        "-lc",
+        "source /opt/ros/jazzy/setup.bash && "
+        "source /home/rj/rb2_ros2_ws/install/setup.bash && "
+        + cmd,
+    ]
     try:
-        return subprocess.run(
-            [
-                "bash",
-                "-lc",
-                "source /opt/ros/jazzy/setup.bash && "
-                "source /home/rj/rb2_ros2_ws/install/setup.bash && "
-                + cmd,
-            ],
+        # Groupe de processus à part : au timeout, subprocess.run ne tuait que
+        # bash et laissait des « ros2 lifecycle get » orphelins bloqués, qui
+        # chargeaient ROS et bloquaient rb2-slam-start-bg.
+        proc = subprocess.Popen(
+            args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
-            check=False,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as e:
-        return subprocess.CompletedProcess(
-            args=e.cmd,
-            returncode=124,
-            stdout=e.stdout or "",
-            stderr=(e.stderr or "") + f"\nTIMEOUT après {timeout} s: {cmd}",
-        )
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+            out, err = proc.communicate()
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=124,
+                stdout=out or "",
+                stderr=(err or "") + f"\nTIMEOUT après {timeout} s: {cmd}",
+            )
+        return subprocess.CompletedProcess(args=args, returncode=proc.returncode, stdout=out, stderr=err)
     except Exception as e:
         return subprocess.CompletedProcess(
             args=cmd,
