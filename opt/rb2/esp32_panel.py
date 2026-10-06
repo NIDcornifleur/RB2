@@ -449,7 +449,7 @@ RB2_HEADING_HOLD_KP = 1.5            # % de correction par degré d'écart
 # 14 pi : 2,5 po de dérive, la correction P de 1 % ne faisait que le figer).
 # Il est mémorisé d'une ligne droite à l'autre (une valeur pour AVANCE, une
 # pour RECUL) : RB2 « apprend » son biais (~1 %) et le compense dès le départ.
-RB2_HEADING_HOLD_KI = 0.5            # % par degré·seconde
+RB2_HEADING_HOLD_KI = 0.25           # % par degré·seconde (0,5 dépassait : 2 po à gauche sur 14 pi)
 RB2_HEADING_HOLD_MAX_PCT = 8         # correction maximale, en %
 RB2_HEADING_HOLD_DEADBAND_DEG = 0.2
 RB2_HEADING_HOLD_GAP_S = 0.8         # pause plus longue -> nouvelle ligne droite
