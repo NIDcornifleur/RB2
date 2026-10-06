@@ -4002,6 +4002,118 @@ _rb2_start_odo()
 
 # === RB2 ODOMÈTRE SERVEUR - END ===
 
+# === RB2 TICKS SLAM - BEGIN ===
+# Alimente /tmp/rb2_wheel_ticks.json (-> /wheel_ticks -> rb2_odometry -> /odom +
+# TF odom->base_link) pendant que rb2-slam.service tourne.
+#
+# Sans ça, slam_toolbox rejette TOUS les scans (« Message Filter dropping message
+# ... queue is full » : pas de TF odom) et /map ne publie jamais rien -> SAUVEG.
+# échoue « aucun message /map reçu ». Le fichier n'était écrit que par la route
+# /encoders, que /lidar_drive2 n'appelle plus depuis l'odomètre serveur
+# (dd956aa) ; le firmware ESP32 n'émet pas les lignes compactes « ENC ... »
+# prévues par rb2_esp32.py.
+#
+# Lit « enc » ~10 fois/s, seulement si le SLAM est actif, et jamais pendant un
+# SUIVRE TRACE/RETOUR (le worker lit déjà les encodeurs et écrit le fichier).
+
+import subprocess as _rb2_slamticks_subprocess
+import threading as _rb2_slamticks_threading
+
+RB2_SLAM_TICKS_PERIOD_S = 0.1
+RB2_SLAM_TICKS_SEND_WAIT_S = 0.08
+RB2_SLAM_TICKS_CHECK_S = 2.0
+
+_rb2_slamticks_started = False
+_rb2_slamticks_state = {"slam_active": False, "checked": 0.0, "writes": 0, "misses": 0}
+
+
+def _rb2_slamticks_slam_active():
+    now = time.time()
+    if now - _rb2_slamticks_state["checked"] >= RB2_SLAM_TICKS_CHECK_S:
+        try:
+            r = _rb2_slamticks_subprocess.run(
+                ["systemctl", "is-active", "--quiet", "rb2-slam.service"],
+                timeout=3,
+                check=False,
+            )
+            _rb2_slamticks_state["slam_active"] = (r.returncode == 0)
+        except Exception:
+            _rb2_slamticks_state["slam_active"] = False
+        _rb2_slamticks_state["checked"] = now
+    return _rb2_slamticks_state["slam_active"]
+
+
+def _rb2_slamticks_last_block(lines):
+    """Valeurs du DERNIER bloc « ENCODEURS RB2 » complet de lines, sinon None.
+
+    On ne peut pas se fier à send()["lines"] : RB2ESP32.send() découpe
+    last_lines[start_index:], toujours vide une fois le tampon (200 lignes)
+    plein. Et parse_encoders_from_text prend le PREMIER bloc trouvé (le plus
+    vieux) : on isole donc le dernier nous-mêmes.
+    """
+    for i in range(len(lines) - 1, -1, -1):
+        if "ENCODEURS RB2" in str(lines[i]):
+            block = lines[i:i + 5]
+            values = parse_encoders_from_lines(block)
+            if all(values.get(k) is not None for k in ("FL", "FR", "RR", "RL")):
+                return values
+    return None
+
+
+def _rb2_slamticks_tick():
+    if not _rb2_slamticks_slam_active():
+        return
+    try:
+        if rb2_trace_follow_is_running():
+            return
+    except Exception:
+        pass
+    # Comme l'odomètre : ne jamais (re)ouvrir le port série depuis un fil de fond.
+    try:
+        if not (esp32.ser and getattr(esp32.ser, "is_open", False)):
+            return
+    except Exception:
+        return
+
+    esp32.send("enc", wait=RB2_SLAM_TICKS_SEND_WAIT_S)
+    values = _rb2_slamticks_last_block(esp32.get_last_lines(20))
+    if values is None:
+        # Pas de bloc complet : surtout ne pas écrire de 0 à la place d'une
+        # roue (rb2_write_wheel_ticks_json fait « or 0 »), l'odométrie bondirait.
+        _rb2_slamticks_state["misses"] += 1
+        return
+
+    if rb2_write_wheel_ticks_json(values):
+        _rb2_slamticks_state["writes"] += 1
+
+
+def _rb2_slamticks_loop():
+    while True:
+        try:
+            _rb2_slamticks_tick()
+        except Exception:
+            pass
+        time.sleep(RB2_SLAM_TICKS_PERIOD_S)
+
+
+def _rb2_start_slamticks():
+    global _rb2_slamticks_started
+    if _rb2_slamticks_started:
+        return
+    _rb2_slamticks_started = True
+    t = _rb2_slamticks_threading.Thread(target=_rb2_slamticks_loop, name="rb2-ticks-slam", daemon=True)
+    t.start()
+
+
+@app.route("/slam_ticks_status", methods=["GET"])
+def rb2_slam_ticks_status():
+    return jsonify(dict(_rb2_slamticks_state, ok=True))
+
+
+_rb2_start_slamticks()
+
+# === RB2 TICKS SLAM - END ===
+
 
 
 
