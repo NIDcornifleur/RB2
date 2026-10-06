@@ -432,6 +432,128 @@ def rb2_is_stop_drive(command_text):
     return parsed is not None and parsed[0] == 0 and parsed[1] == 0
 
 
+# --- MAINTIEN DE CAP AU GYROSCOPE (AVANCE / RECUL) ---
+# La conduite est en boucle ouverte (« d v,v » = même PWM des deux côtés) et
+# RB2 tire à droite : moteurs gauches ~2 % plus rapides (mesuré 2026-10-06 :
+# 1,5 po de dérive sur 6 pi). Pendant une ligne droite (gauche == droite),
+# on retient le cap BNO055 du début et on corrige gauche/droite à chaque
+# impulsion (~280 ms) pour le garder.
+#
+# Cap BNO055 : sens horaire positif (tourner à droite fait monter le cap).
+# err > 0 = RB2 a tourné à droite -> il faut tourner à gauche -> droite plus
+# vite que gauche. Rotation ∝ (droite - gauche) dans les deux sens de marche,
+# donc gauche = v - c, droite = v + c vaut pour AVANCE comme pour RECUL.
+RB2_HEADING_HOLD_ENABLED = True
+RB2_HEADING_HOLD_KP = 1.5            # % de correction par degré d'écart
+RB2_HEADING_HOLD_MAX_PCT = 8         # correction maximale, en %
+RB2_HEADING_HOLD_DEADBAND_DEG = 0.5
+RB2_HEADING_HOLD_GAP_S = 0.8         # pause plus longue -> nouvelle ligne droite
+RB2_HEADING_HOLD_IMU_MAX_AGE_S = 0.6
+RB2_HEADING_HOLD_IMU_FILE = "/tmp/rb2_imu.json"
+
+RB2_HEADING_HOLD_LOCK = threading.Lock()
+RB2_HEADING_HOLD_STATE = {
+    "target_deg": None,
+    "speed": None,
+    "last_time": 0.0,
+    "heading_deg": None,
+    "error_deg": None,
+    "correction_pct": 0,
+    "sent": None,
+    "reason": "jamais utilisé",
+}
+
+
+def _rb2_heading_hold_read_imu():
+    """Cap BNO055 frais en degrés, ou None (fichier absent, vieux ou ok=false)."""
+    try:
+        with open(RB2_HEADING_HOLD_IMU_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("ok") is not True:
+            return None
+        if time.time() - float(d.get("stamp") or 0.0) > RB2_HEADING_HOLD_IMU_MAX_AGE_S:
+            return None
+        h = float(d.get("heading_deg"))
+        return h if h == h and abs(h) != float("inf") else None
+    except Exception:
+        return None
+
+
+def rb2_heading_hold_apply(left, right):
+    """Renvoie (gauche, droite) corrigés pour garder le cap en ligne droite.
+
+    Ne touche à rien hors ligne droite (virages, STOP), si le gyroscope n'est
+    pas frais, ou si le maintien est désactivé : dans ces cas, le cap cible
+    est oublié et la prochaine ligne droite repart du cap du moment.
+    """
+    now = time.time()
+    with RB2_HEADING_HOLD_LOCK:
+        st = RB2_HEADING_HOLD_STATE
+
+        def passthrough(reason):
+            st["target_deg"] = None
+            st["speed"] = None
+            st["correction_pct"] = 0
+            st["error_deg"] = None
+            st["sent"] = (left, right)
+            st["reason"] = reason
+            return left, right
+
+        if not RB2_HEADING_HOLD_ENABLED:
+            return passthrough("désactivé")
+        if left != right or left == 0:
+            return passthrough("pas en ligne droite")
+
+        heading = _rb2_heading_hold_read_imu()
+        if heading is None:
+            return passthrough("gyroscope indisponible ou trop vieux")
+        st["heading_deg"] = heading
+
+        new_segment = (
+            st["target_deg"] is None
+            or st["speed"] != left
+            or now - st["last_time"] > RB2_HEADING_HOLD_GAP_S
+        )
+        st["last_time"] = now
+        if new_segment:
+            st["target_deg"] = heading
+            st["speed"] = left
+            st["error_deg"] = 0.0
+            st["correction_pct"] = 0
+            st["sent"] = (left, right)
+            st["reason"] = "nouvelle ligne droite, cap retenu"
+            return left, right
+
+        err = heading - st["target_deg"]
+        while err > 180.0:
+            err -= 360.0
+        while err < -180.0:
+            err += 360.0
+        st["error_deg"] = round(err, 2)
+
+        c = 0.0 if abs(err) < RB2_HEADING_HOLD_DEADBAND_DEG else RB2_HEADING_HOLD_KP * err
+        # Jamais inverser une roue : |c| < |v|.
+        limit = min(RB2_HEADING_HOLD_MAX_PCT, abs(left) - 1)
+        c = int(round(max(-limit, min(limit, c))))
+
+        new_left = max(-100, min(100, left - c))
+        new_right = max(-100, min(100, right + c))
+        st["correction_pct"] = c
+        st["sent"] = (new_left, new_right)
+        st["reason"] = "correction" if c else "dans la tolérance"
+        return new_left, new_right
+
+
+def rb2_heading_hold_snapshot():
+    with RB2_HEADING_HOLD_LOCK:
+        snap = dict(RB2_HEADING_HOLD_STATE)
+    snap["enabled"] = RB2_HEADING_HOLD_ENABLED
+    snap["kp"] = RB2_HEADING_HOLD_KP
+    snap["max_pct"] = RB2_HEADING_HOLD_MAX_PCT
+    snap["age_s"] = round(time.time() - snap["last_time"], 2) if snap["last_time"] else None
+    return snap
+
+
 # --- Journalisation des commandes moteur dans la trace active ---
 TRACE_DIR = "/opt/rb2/traces"
 TRACE_PID_FILE = "/tmp/rb2_trace_passive.pid"
@@ -845,12 +967,20 @@ def rb2_safe_drive_send(command_text, data):
         except Exception:
             pass
 
+    # Maintien de cap en ligne droite (gauche == droite) : corrige la dérive.
+    sent_left, sent_right = parsed
+    try:
+        sent_left, sent_right = rb2_heading_hold_apply(parsed[0], parsed[1])
+    except Exception:
+        sent_left, sent_right = parsed
+    sent_command = f"d{sent_left},{sent_right}"
+
     # Pour les commandes moteur, ne pas attendre une réponse série.
     # Cela évite d'empiler les requêtes Flask pendant la conduite.
-    result = esp32.send(command_text, wait=0.0)
+    result = esp32.send(sent_command, wait=0.0)
     drive_file = rb2_log_drive_command_to_trace(
-        command_text, parsed[0], parsed[1], seq=seq, token=token, age_ms=age_ms,
-        note="stop" if is_stop else "drive"
+        sent_command, sent_left, sent_right, seq=seq, token=token, age_ms=age_ms,
+        note="stop" if is_stop else ("drive cap" if sent_command != command_text else "drive")
     )
     if drive_file:
         result["trace_drive_file"] = os.path.basename(drive_file)
@@ -858,7 +988,14 @@ def rb2_safe_drive_send(command_text, data):
     result["drive_token"] = token
     result["age_ms"] = age_ms
     result["drive_safety"] = "commande moteur acceptée"
+    if sent_command != command_text:
+        result["heading_hold"] = {"requested": command_text, "sent": sent_command}
     return result
+
+
+@app.route("/heading_hold_status", methods=["GET"])
+def rb2_heading_hold_status():
+    return jsonify(dict(rb2_heading_hold_snapshot(), ok=True))
 
 
 # --- SUIVRE TRACE : suivi réel par odométrie encodeurs ---
