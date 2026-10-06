@@ -14797,18 +14797,43 @@ async function ld2SlamStart(btn) {
   ld2SlamSchedule(LD2_SLAM_POLL_FAST_MS);
 }
 
+// ARRÊTER : le serveur (/slam_stop) sauvegarde lui-même la carte avant
+// d'arrêter. La page ne fait qu'afficher le résultat (10-30 s).
 async function ld2SlamStop(btn) {
-  // La carte en mémoire est perdue à l'arrêt : on la sauvegarde d'abord,
-  // TOUJOURS (même raison que TÉLÉCH. PNG : ne pas se fier à ld2SlamActive).
-  const save = await ld2SlamSaveNow(btn, "SAUVEG…", true);
-  if (!save.ok &&
-      !confirm("La carte n'a pas pu être sauvegardée :\n" + save.error +
-               "\n\nArrêter le SLAM quand même (carte perdue) ?")) {
-    return;
+  const old = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "SAUVEG…";
   }
 
-  const j = await ld2Post("/slam_stop", btn, "ARRÊTÉ");
-  if (!j) return;
+  let j = null;
+  try {
+    const r = await fetch("/slam_stop", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: "{}",
+      cache: "no-store"
+    });
+    try { j = await r.json(); } catch(e) {}
+    if (!r.ok || !j || j.ok !== true) {
+      alert("Arrêt SLAM refusé\n" + ((j && (j.stderr || j.error)) || ("HTTP " + r.status)));
+      return;
+    }
+  } catch(e) {
+    alert("Erreur arrêt SLAM\n" + e);
+    return;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+
+  if (j.saved) {
+    ld2Flash(btn, "CARTE OK", 2000);
+  } else if (j.save_error !== "SLAM déjà arrêté") {
+    alert("SLAM arrêté, mais la carte n'a pas pu être sauvegardée :\n" + j.save_error);
+  }
 
   ld2SlamStartingSince = 0;
   ld2SlamActive = false;
@@ -17165,7 +17190,37 @@ def slam_start():
 
 @app.route("/slam_stop", methods=["POST"])
 def slam_stop():
+    """Arrête le SLAM en sauvegardant AUTOMATIQUEMENT la carte d'abord.
+
+    Comme une vidéo qui s'enregistre à l'arrêt : la carte est en mémoire dans
+    slam_toolbox et serait perdue. Fait côté serveur pour ne dépendre d'aucun
+    état de la page. La carte est sauvegardée avant l'arrêt, même si la
+    sauvegarde échoue (raison renvoyée dans save_error).
+    """
     import subprocess
+
+    service = subprocess.run(
+        ["systemctl", "is-active", "--quiet", "rb2-slam.service"],
+        timeout=5,
+        check=False,
+    )
+    saved = False
+    png = None
+    save_error = ""
+    if service.returncode == 0:
+        try:
+            resp = slam_save_map()
+            if isinstance(resp, tuple):
+                resp = resp[0]
+            data = resp.get_json(silent=True) or {}
+            saved = data.get("ok") is True
+            png = data.get("png")
+            if not saved:
+                save_error = str(data.get("error") or data.get("save_stderr") or "échec inconnu").strip()
+        except Exception as e:
+            save_error = f"exception: {e}"
+    else:
+        save_error = "SLAM déjà arrêté"
 
     r = subprocess.run(
         ["sudo", "-n", "systemctl", "stop", "rb2-slam.service"],
@@ -17178,6 +17233,9 @@ def slam_stop():
 
     return jsonify({
         "ok": r.returncode == 0,
+        "saved": saved,
+        "png": png,
+        "save_error": save_error,
         "stdout": r.stdout,
         "stderr": r.stderr,
     })
