@@ -14542,9 +14542,8 @@ LIDAR_DRIVE2_BARS_HTML = r"""
           <div class="ld2-row slam">
             <div class="ld2-label">SLAM / CARTE</div>
             <button class="ld2-btn ld2-green"  id="ld2SlamStartBtn" onclick="ld2SlamStart(this)">DÉMARRER</button>
-            <button class="ld2-btn ld2-blue"   onclick="ld2Post('/slam_save_map', this, 'SAUVÉ')">SAUVEG.</button>
-            <button class="ld2-btn ld2-purple" onclick="ld2DownloadPng(this)">TÉLÉCH. PNG</button>
             <button class="ld2-btn ld2-brown"  onclick="ld2SlamStop(this)">ARRÊTER</button>
+            <button class="ld2-btn ld2-purple" onclick="ld2DownloadPng(this)">TÉLÉCH. PNG</button>
             <button class="ld2-btn ld2-orange" onclick="ld2Post('/zero_photo', this, 'PHOTO OK')">PHOTO</button>
             <button class="ld2-btn ld2-gray"   onclick="ld2Post('/zero_video_toggle', this, 'VIDÉO OK')">VIDÉO</button>
             <button class="ld2-btn ld2-green"  onclick="ld2Recup(this)">RÉCUP</button>
@@ -14667,31 +14666,27 @@ async function ld2SlamSaveNow(btn, busyText, quiet) {
   }
 }
 
-// TÉLÉCH. PNG : tente TOUJOURS de sauvegarder la carte actuelle d'abord (sans
-// se fier à ld2SlamActive : /slam_status peut expirer sous la charge du SLAM et
-// faire croire à tort que le SLAM est arrêté). Si la sauvegarde échoue, prévient
-// de la date de la dernière carte sauvegardée.
+// TÉLÉCH. PNG : télécharge la dernière carte (ARRÊTER la sauvegarde
+// automatiquement). Si le SLAM tourne encore, sauvegarde d'abord la carte du
+// moment ; sinon, télécharge directement la dernière, sans question.
 async function ld2DownloadPng(btn) {
-  const save = await ld2SlamSaveNow(btn, "SAUVEG…", true);
-  if (!save.ok) {
-    let info = null;
-    try {
-      const r = await fetch("/slam_last_map_info", {cache: "no-store"});
-      info = await r.json();
-    } catch(e) {}
-
-    if (info && info.exists === false) {
-      alert("Aucune carte sauvegardée.\n\nDÉMARRER le SLAM, faire rouler RB2, puis TÉLÉCH. PNG.");
-      return;
-    }
-    if (info && info.exists) {
-      if (!confirm("Pas de nouvelle carte (" + save.error + ").\n\n" +
-          "Dernière carte sauvegardée : " + info.saved_at + "\n(" + info.name + ")\n\n" +
-          "La télécharger quand même ?")) return;
-    }
+  if (ld2SlamActive) {
+    await ld2SlamSaveNow(btn, "SAUVEG…", true);
   }
 
-  ld2Flash(btn, "PNG...", 900);
+  let info = null;
+  try {
+    const r = await fetch("/slam_last_map_info", {cache: "no-store"});
+    info = await r.json();
+  } catch(e) {}
+
+  if (info && info.exists === false) {
+    alert("Aucune carte encore.\n\nDÉMARRER, faire rouler RB2, puis ARRÊTER.");
+    return;
+  }
+
+  const heure = (info && info.saved_at) ? info.saved_at.slice(-5) : "";
+  ld2Flash(btn, heure ? "PNG " + heure : "PNG...", 1500);
   window.location.href = "/slam_download_png";
 }
 
