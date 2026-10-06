@@ -445,8 +445,13 @@ def rb2_is_stop_drive(command_text):
 # donc gauche = v - c, droite = v + c vaut pour AVANCE comme pour RECUL.
 RB2_HEADING_HOLD_ENABLED = True
 RB2_HEADING_HOLD_KP = 1.5            # % de correction par degré d'écart
+# Terme intégral : sans lui, un écart de ~0,8° restait tout le trajet (essai
+# 14 pi : 2,5 po de dérive, la correction P de 1 % ne faisait que le figer).
+# Il est mémorisé d'une ligne droite à l'autre (une valeur pour AVANCE, une
+# pour RECUL) : RB2 « apprend » son biais (~1 %) et le compense dès le départ.
+RB2_HEADING_HOLD_KI = 0.5            # % par degré·seconde
 RB2_HEADING_HOLD_MAX_PCT = 8         # correction maximale, en %
-RB2_HEADING_HOLD_DEADBAND_DEG = 0.5
+RB2_HEADING_HOLD_DEADBAND_DEG = 0.2
 RB2_HEADING_HOLD_GAP_S = 0.8         # pause plus longue -> nouvelle ligne droite
 RB2_HEADING_HOLD_IMU_MAX_AGE_S = 0.6
 RB2_HEADING_HOLD_IMU_FILE = "/tmp/rb2_imu.json"
@@ -461,6 +466,8 @@ RB2_HEADING_HOLD_STATE = {
     "correction_pct": 0,
     "sent": None,
     "reason": "jamais utilisé",
+    # Intégrale (degré·seconde) apprise, par sens de marche.
+    "integral": {"avance": 0.0, "recul": 0.0},
 }
 
 
@@ -509,20 +516,29 @@ def rb2_heading_hold_apply(left, right):
             return passthrough("gyroscope indisponible ou trop vieux")
         st["heading_deg"] = heading
 
+        sens = "avance" if left > 0 else "recul"
+        limit = min(RB2_HEADING_HOLD_MAX_PCT, abs(left) - 1)   # jamais inverser une roue
+        i_max = RB2_HEADING_HOLD_MAX_PCT / RB2_HEADING_HOLD_KI  # anti-emballement
+
         new_segment = (
             st["target_deg"] is None
             or st["speed"] != left
             or now - st["last_time"] > RB2_HEADING_HOLD_GAP_S
         )
+        dt = 0.0 if new_segment else min(now - st["last_time"], RB2_HEADING_HOLD_GAP_S)
         st["last_time"] = now
         if new_segment:
             st["target_deg"] = heading
             st["speed"] = left
             st["error_deg"] = 0.0
-            st["correction_pct"] = 0
-            st["sent"] = (left, right)
+            # On repart avec le biais appris (terme intégral seul).
+            c = int(round(max(-limit, min(limit, RB2_HEADING_HOLD_KI * st["integral"][sens]))))
+            new_left = max(-100, min(100, left - c))
+            new_right = max(-100, min(100, right + c))
+            st["correction_pct"] = c
+            st["sent"] = (new_left, new_right)
             st["reason"] = "nouvelle ligne droite, cap retenu"
-            return left, right
+            return new_left, new_right
 
         err = heading - st["target_deg"]
         while err > 180.0:
@@ -531,10 +547,12 @@ def rb2_heading_hold_apply(left, right):
             err += 360.0
         st["error_deg"] = round(err, 2)
 
-        c = 0.0 if abs(err) < RB2_HEADING_HOLD_DEADBAND_DEG else RB2_HEADING_HOLD_KP * err
-        # Jamais inverser une roue : |c| < |v|.
-        limit = min(RB2_HEADING_HOLD_MAX_PCT, abs(left) - 1)
-        c = int(round(max(-limit, min(limit, c))))
+        integ = st["integral"][sens] + err * dt
+        integ = max(-i_max, min(i_max, integ))
+        st["integral"][sens] = integ
+
+        p_term = 0.0 if abs(err) < RB2_HEADING_HOLD_DEADBAND_DEG else RB2_HEADING_HOLD_KP * err
+        c = int(round(max(-limit, min(limit, p_term + RB2_HEADING_HOLD_KI * integ))))
 
         new_left = max(-100, min(100, left - c))
         new_right = max(-100, min(100, right + c))
@@ -549,6 +567,8 @@ def rb2_heading_hold_snapshot():
         snap = dict(RB2_HEADING_HOLD_STATE)
     snap["enabled"] = RB2_HEADING_HOLD_ENABLED
     snap["kp"] = RB2_HEADING_HOLD_KP
+    snap["ki"] = RB2_HEADING_HOLD_KI
+    snap["integral"] = {k: round(v, 2) for k, v in snap["integral"].items()}
     snap["max_pct"] = RB2_HEADING_HOLD_MAX_PCT
     snap["age_s"] = round(time.time() - snap["last_time"], 2) if snap["last_time"] else None
     return snap
