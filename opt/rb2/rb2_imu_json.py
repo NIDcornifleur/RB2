@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -29,13 +30,31 @@ REG_EULER_R = 0x1C
 REG_EULER_P = 0x1E
 
 MODE_CONFIG = 0x00
+MODE_ACCGYRO = 0x05   # accel + gyro bruts, sans fusion
 MODE_IMUPLUS = 0x08   # gyro + accel, sans magnétomètre
 MODE_NDOF = 0x0C      # gyro + accel + magnétomètre
 
-# Pour RB2 on commence volontairement sans magnétomètre.
-# Les moteurs, BTS7960 et câbles de puissance peuvent perturber le magnétomètre.
-MODE_USED = MODE_IMUPLUS
-MODE_NAME = "IMUPLUS"
+# Pas de magnétomètre : les moteurs, BTS7960 et câbles de puissance le perturbent.
+# Pas de fusion non plus : en IMUPLUS, la puce efface les rotations lentes
+# (essai 2026-10-07 : 10° en 35 s -> cap +2° seulement ; même gyro.z est
+# compensé). En ACCGYRO on intègre nous-mêmes le gyro brut (90° lents -> 92°),
+# et roulis/tangage viennent de l'accéléromètre.
+MODE_USED = MODE_ACCGYRO
+MODE_NAME = "ACCGYRO"
+
+LOOP_PERIOD_S = 0.02        # intégration du gyro à 50 Hz
+WRITE_EVERY = 5             # fichier JSON à 10 Hz, comme avant
+TILT_FILTER_TC_S = 0.3      # filtre passe-bas du roulis/tangage (accéléromètre)
+
+# Recalage lent du biais gyro Z, seulement quand RB2 est immobile.
+# Fenêtre de 2 s : on la juge immobile si le gyro (biais retiré) reste petit
+# sur les 3 axes et si l'accéléromètre ne vibre pas (moteurs arrêtés).
+REST_WINDOW_S = 2.0
+REST_GYRO_MAX_DPS = 0.5     # chaque échantillon, 3 axes
+REST_MEAN_Z_MAX_DPS = 0.1   # moyenne Z de la fenêtre
+REST_ACC_STD_MAX = 0.08     # écart-type de |accel| en m/s²
+REST_BIAS_GAIN = 0.02       # constante de temps ~100 s : une rotation lente
+                            # vraie n'est presque pas absorbée
 
 try:
     from smbus2 import SMBus
@@ -91,11 +110,11 @@ def write_byte(bus, reg, val, delay=0.03):
     time.sleep(delay)
 
 
-def read_euler(bus):
-    heading = read_s16(bus, REG_EULER_H) / 16.0
-    roll = read_s16(bus, REG_EULER_R) / 16.0
-    pitch = read_s16(bus, REG_EULER_P) / 16.0
-    return heading, roll, pitch
+def tilt_from_accel(ax, ay, az):
+    """Roulis/tangage (degrés) dans la convention des angles d'Euler BNO055 d'avant."""
+    roll = math.degrees(math.atan2(ax, math.sqrt(ay * ay + az * az)))
+    pitch = math.degrees(math.atan2(ay, az))
+    return roll, pitch
 
 
 def norm_angle_180(deg):
@@ -136,32 +155,33 @@ def init_bno055(bus):
 
 
 def auto_zero(bus, seconds=3.0):
-    print("BNO055: zéro automatique roll/pitch, garder RB2 immobile et à plat...", flush=True)
+    print("BNO055: zéro automatique roll/pitch + biais gyro, garder RB2 immobile et à plat...", flush=True)
 
-    samples = []
+    tilts = []
+    gyro_z = []
     t_end = time.time() + seconds
 
     while time.time() < t_end:
         try:
-            h, r, p = read_euler(bus)
-            samples.append((h, r, p))
+            tilts.append(tilt_from_accel(*read_vec3(bus, REG_ACC_X, 100.0)))
+            gyro_z.append(read_vec3(bus, REG_GYR_X, 16.0)[2])
         except Exception:
             pass
-        time.sleep(0.1)
+        time.sleep(LOOP_PERIOD_S)
 
-    if len(samples) < 5:
+    if len(tilts) < 20 or len(gyro_z) < 20:
         raise RuntimeError("pas assez d'échantillons pour zéro automatique")
 
-    heading0 = sum(x[0] for x in samples) / len(samples)
-    roll0 = sum(x[1] for x in samples) / len(samples)
-    pitch0 = sum(x[2] for x in samples) / len(samples)
+    roll0 = sum(x[0] for x in tilts) / len(tilts)
+    pitch0 = sum(x[1] for x in tilts) / len(tilts)
+    bias_z = sum(gyro_z) / len(gyro_z)
 
     print(
-        f"BNO055: zéro établi heading0={heading0:.2f} roll0={roll0:.2f} pitch0={pitch0:.2f}",
+        f"BNO055: zéro établi roll0={roll0:.2f} pitch0={pitch0:.2f} biais_z={bias_z:.4f}°/s",
         flush=True
     )
 
-    return heading0, roll0, pitch0
+    return roll0, pitch0, bias_z
 
 
 def write_error(error_text):
@@ -179,24 +199,67 @@ def write_error(error_text):
 def run_once():
     with SMBus(BUS_NUM) as bus:
         chip = init_bno055(bus)
-        heading0, roll0, pitch0 = auto_zero(bus, seconds=3.0)
+        roll0, pitch0, bias_z = auto_zero(bus, seconds=3.0)
 
-        print(f"RB2 IMU JSON BNO055 actif: 0x{ADDR:02X} -> {OUT_FILE}", flush=True)
+        print(f"RB2 IMU JSON BNO055 actif: 0x{ADDR:02X} {MODE_NAME} -> {OUT_FILE}", flush=True)
+
+        # Cap intégré, relatif au démarrage du service (comme avant).
+        # Signe : -gyro.z, pour que le cap augmente en tournant à droite
+        # comme le cap Euler du BNO055.
+        heading_raw = 0.0
+        roll_f, pitch_f = roll0, pitch0
+        t_prev = time.monotonic()
+        n = 0
+        win_t0 = t_prev
+        win = []            # (gx, gy, gz, |accel|) de la fenêtre d'immobilité
+        rest_ok = True
+        bias_updates = 0
 
         while True:
-            h_raw, r_raw, p_raw = read_euler(bus)
+            ax, ay, az = read_vec3(bus, REG_ACC_X, 100.0)   # m/s²
+            gx, gy, gz = read_vec3(bus, REG_GYR_X, 16.0)    # degrés/s
+
+            now = time.monotonic()
+            dt = min(now - t_prev, 0.2)   # une lecture bloquée ne doit pas tout fausser
+            t_prev = now
+
+            heading_raw -= (gz - bias_z) * dt
+
+            r, p = tilt_from_accel(ax, ay, az)
+            k = dt / (TILT_FILTER_TC_S + dt)
+            roll_f += k * (r - roll_f)
+            pitch_f += k * (p - pitch_f)
+
+            # Recalage du biais sur une fenêtre immobile.
+            if (abs(gx) > REST_GYRO_MAX_DPS or abs(gy) > REST_GYRO_MAX_DPS
+                    or abs(gz - bias_z) > REST_GYRO_MAX_DPS):
+                rest_ok = False
+            win.append((gz, math.sqrt(ax * ax + ay * ay + az * az)))
+            if now - win_t0 >= REST_WINDOW_S:
+                if rest_ok and len(win) >= 20:
+                    mean_z = sum(w[0] for w in win) / len(win)
+                    mean_a = sum(w[1] for w in win) / len(win)
+                    std_a = math.sqrt(sum((w[1] - mean_a) ** 2 for w in win) / len(win))
+                    if abs(mean_z - bias_z) < REST_MEAN_Z_MAX_DPS and std_a < REST_ACC_STD_MAX:
+                        bias_z += REST_BIAS_GAIN * (mean_z - bias_z)
+                        bias_updates += 1
+                win = []
+                win_t0 = now
+                rest_ok = True
+
+            n += 1
+            if n % WRITE_EVERY:
+                time.sleep(LOOP_PERIOD_S)
+                continue
 
             # Convention RB2:
             # - roll: gauche/droite
             # - pitch: avant/arrière
             # Test observé: avant levé -> pitch BNO devient négatif.
             # On inverse donc pitch pour que avant levé devienne positif côté RB2.
-            heading = norm_angle_180(h_raw - heading0)
-            roll = r_raw - roll0
-            pitch = -(p_raw - pitch0)
-
-            ax, ay, az = read_vec3(bus, REG_ACC_X, 100.0)   # m/s²
-            gx, gy, gz = read_vec3(bus, REG_GYR_X, 16.0)    # degrés/s
+            heading = norm_angle_180(heading_raw)
+            roll = roll_f - roll0
+            pitch = -(pitch_f - pitch0)
 
             cal = bus.read_byte_data(ADDR, REG_CALIB)
             sys_cal = (cal >> 6) & 3
@@ -233,16 +296,19 @@ def run_once():
                 "heading_deg": heading,
 
                 "euler_raw": {
-                    "heading_deg": h_raw,
-                    "roll_deg": r_raw,
-                    "pitch_deg": p_raw,
+                    "heading_deg": heading_raw % 360.0,
+                    "roll_deg": roll_f,
+                    "pitch_deg": pitch_f,
                 },
 
                 "zero": {
-                    "heading_deg": heading0,
+                    "heading_deg": 0.0,
                     "roll_deg": roll0,
                     "pitch_deg": pitch0,
                 },
+
+                "gyro_bias_z": bias_z,
+                "gyro_bias_updates": bias_updates,
 
                 "accel": {
                     "x": ax,
@@ -271,7 +337,7 @@ def run_once():
             }
 
             atomic_write_json(OUT_FILE, data)
-            time.sleep(0.10)
+            time.sleep(LOOP_PERIOD_S)
 
 
 def main():
