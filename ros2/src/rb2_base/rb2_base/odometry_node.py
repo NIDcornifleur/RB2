@@ -20,6 +20,10 @@ class RB2OdometryNode(Node):
         self.declare_parameter('odom_frame', 'odom')
         self.declare_parameter('base_frame', 'base_link')
         self.declare_parameter('publish_tf', True)
+        # Sur RB2, les encodeurs droits (FR, RR) comptent en NÉGATIF en marche
+        # avant (« convention RB2 » d'esp32_panel.py, qui les inverse aussi).
+        # /wheel_ticks transporte les valeurs brutes de l'ESP32 : -1.0 ici.
+        self.declare_parameter('right_ticks_sign', 1.0)
 
         self.wheel_diameter = float(self.get_parameter('wheel_diameter_m').value)
         self.track_width = float(self.get_parameter('track_width_m').value)
@@ -27,6 +31,7 @@ class RB2OdometryNode(Node):
         self.odom_frame = str(self.get_parameter('odom_frame').value)
         self.base_frame = str(self.get_parameter('base_frame').value)
         self.publish_tf = bool(self.get_parameter('publish_tf').value)
+        self.right_ticks_sign = float(self.get_parameter('right_ticks_sign').value)
 
         self.wheel_circumference = math.pi * self.wheel_diameter
         self.m_per_tick = self.wheel_circumference / self.ticks_per_rev
@@ -58,7 +63,7 @@ class RB2OdometryNode(Node):
         self.get_logger().info(
             f"RB2 odometry started: wheel_diameter={self.wheel_diameter:.3f} m, "
             f"track_width={self.track_width:.3f} m, ticks_per_rev={self.ticks_per_rev:.1f}, "
-            f"m_per_tick={self.m_per_tick:.8f}"
+            f"m_per_tick={self.m_per_tick:.8f}, right_ticks_sign={self.right_ticks_sign:+.0f}"
         )
 
     def reset_callback(self, msg):
@@ -77,6 +82,8 @@ class RB2OdometryNode(Node):
             return
 
         fl, fr, rr, rl = [int(v) for v in msg.data[:4]]
+        fr = int(fr * self.right_ticks_sign)
+        rr = int(rr * self.right_ticks_sign)
         now = self.get_clock().now()
 
         if self.last_ticks is None:

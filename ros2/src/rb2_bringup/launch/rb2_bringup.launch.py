@@ -52,6 +52,7 @@ def generate_launch_description():
             {'wheel_diameter_m': 0.085},
             {'track_width_m': 0.225},
             {'ticks_per_rev': 10529.0},
+            {'right_ticks_sign': -1.0},
             {'odom_frame': 'odom'},
             {'base_frame': 'base_link'},
             {'publish_tf': True},
