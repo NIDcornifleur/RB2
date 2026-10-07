@@ -452,6 +452,10 @@ RB2_HEADING_HOLD_KP = 1.5            # % de correction par degré d'écart
 RB2_HEADING_HOLD_KI = 0.25           # % par degré·seconde (0,5 dépassait : 2 po à gauche sur 14 pi)
 RB2_HEADING_HOLD_MAX_PCT = 8         # correction maximale, en %
 RB2_HEADING_HOLD_DEADBAND_DEG = 0.2
+# Au-delà de cet écart, ce n'est plus un biais des moteurs mais un obstacle
+# (essai RECUL : frottement contre le mur, -10°, intégrale saturée à -32) :
+# on corrige encore, mais on n'apprend pas.
+RB2_HEADING_HOLD_LEARN_MAX_DEG = 3.0
 RB2_HEADING_HOLD_GAP_S = 0.8         # pause plus longue -> nouvelle ligne droite
 RB2_HEADING_HOLD_IMU_MAX_AGE_S = 0.6
 RB2_HEADING_HOLD_IMU_FILE = "/tmp/rb2_imu.json"
@@ -547,11 +551,13 @@ def rb2_heading_hold_apply(left, right):
             err += 360.0
         st["error_deg"] = round(err, 2)
 
-        integ = st["integral"][sens] + err * dt
-        integ = max(-i_max, min(i_max, integ))
-        st["integral"][sens] = integ
-
+        integ = st["integral"][sens]
         p_term = 0.0 if abs(err) < RB2_HEADING_HOLD_DEADBAND_DEG else RB2_HEADING_HOLD_KP * err
+        saturated = abs(p_term + RB2_HEADING_HOLD_KI * integ) >= limit
+        if abs(err) <= RB2_HEADING_HOLD_LEARN_MAX_DEG and not saturated:
+            integ = max(-i_max, min(i_max, integ + err * dt))
+            st["integral"][sens] = integ
+
         c = int(round(max(-limit, min(limit, p_term + RB2_HEADING_HOLD_KI * integ))))
 
         new_left = max(-100, min(100, left - c))
