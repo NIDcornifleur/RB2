@@ -40,6 +40,17 @@ BRIDGE_SERVICES = [
 
 BRINGUP_SERVICE = "rb2-bringup.service"
 
+# Réinitialisation USB du LIDAR : à partir de la 2e relance de rb2-bringup
+# consécutive, on débranche/rebranche logiquement le port USB du LIDAR avant de
+# relancer bringup. Cas du 2026-10-09 : la puce CP2102 du LIDAR ne répondait
+# plus (noyau : "cp210x ttyUSB1: failed set request 0x12 status: -110"), /scan
+# restait muet malgré "communication is normal" du pilote, et les relances de
+# rb2-bringup seules n'y changeaient rien.
+LIDAR_DEV = "/dev/lidar"
+USB_RESET_FROM_ATTEMPT = 2
+USB_OFF_S = 2.0
+USB_REAPPEAR_TIMEOUT_S = 15.0
+
 
 def log(msg):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
@@ -80,6 +91,75 @@ def restart_services(services):
     except Exception as e:
         log(f"ERREUR restart_services: {e}")
         return False
+
+
+def lidar_usb_device_dir():
+    """Dossier sysfs du périphérique USB (ex. .../usb4/4-1) derrière /dev/lidar."""
+    tty = os.path.basename(os.path.realpath(LIDAR_DEV))
+    path = os.path.realpath(f"/sys/class/tty/{tty}/device")
+    while path not in ("/", "/sys"):
+        if os.path.exists(os.path.join(path, "authorized")) and os.path.exists(
+            os.path.join(path, "idVendor")
+        ):
+            return path
+        path = os.path.dirname(path)
+    return None
+
+
+def write_sysfs(path, value):
+    with open(path, "w") as f:
+        f.write(value)
+
+
+def systemctl(action, service):
+    cmd = ["systemctl", action, service]
+    log("RUN: " + " ".join(cmd))
+    try:
+        p = subprocess.run(cmd, text=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=35)
+        if (p.stdout or "").strip():
+            log(p.stdout.strip())
+        log(f"EXIT: {p.returncode}")
+    except Exception as e:
+        log(f"ERREUR systemctl {action} {service}: {e}")
+
+
+def reset_lidar_usb_and_restart_bringup():
+    """Arrête bringup, réinitialise le port USB du LIDAR, puis relance bringup.
+
+    Retourne False si le port USB est introuvable (bringup est alors relancé
+    normalement par l'appelant)."""
+    usb_dir = lidar_usb_device_dir()
+    if not usb_dir:
+        log(f"Réinitialisation USB impossible: périphérique USB de {LIDAR_DEV} introuvable")
+        return False
+
+    authorized = os.path.join(usb_dir, "authorized")
+    log(f"Réinitialisation USB du LIDAR: {usb_dir}")
+    systemctl("stop", BRINGUP_SERVICE)
+    try:
+        write_sysfs(authorized, "0")
+        time.sleep(USB_OFF_S)
+        write_sysfs(authorized, "1")
+    except Exception as e:
+        log(f"ERREUR réinitialisation USB: {e}")
+        try:
+            write_sysfs(authorized, "1")
+        except Exception:
+            pass
+
+    deadline = time.time() + USB_REAPPEAR_TIMEOUT_S
+    while not os.path.exists(LIDAR_DEV) and time.time() < deadline:
+        time.sleep(0.5)
+    if os.path.exists(LIDAR_DEV):
+        log(f"{LIDAR_DEV} réapparu -> {os.path.realpath(LIDAR_DEV)}")
+    else:
+        log(f"{LIDAR_DEV} toujours absent après {USB_REAPPEAR_TIMEOUT_S:.0f}s")
+        # udev peut créer le lien juste après : petite marge avant de relancer.
+        time.sleep(2.0)
+
+    systemctl("start", BRINGUP_SERVICE)
+    return True
 
 
 def main():
@@ -142,7 +222,11 @@ def main():
                 f"Étape 2: redémarrage rb2-bringup puis ponts JSON "
                 f"(tentative {consecutive_bringup_restarts}/{MAX_CONSECUTIVE_BRINGUP_RESTARTS})"
             )
-            restart_services([BRINGUP_SERVICE])
+            if not (
+                consecutive_bringup_restarts >= USB_RESET_FROM_ATTEMPT
+                and reset_lidar_usb_and_restart_bringup()
+            ):
+                restart_services([BRINGUP_SERVICE])
             time.sleep(BRINGUP_SETTLE_S)
             restart_services(BRIDGE_SERVICES)
             last_action = time.time()
