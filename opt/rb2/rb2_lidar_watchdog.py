@@ -124,6 +124,21 @@ def systemctl(action, service):
         log(f"ERREUR systemctl {action} {service}: {e}")
 
 
+def active_dependents(service):
+    """Services actifs qui ont Requires= sur service."""
+    try:
+        p = subprocess.run(["systemctl", "show", "-p", "RequiredBy", "--value", service],
+                           text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=10)
+        units = (p.stdout or "").split()
+        return [u for u in units
+                if subprocess.run(["systemctl", "is-active", "--quiet", u],
+                                  timeout=10).returncode == 0]
+    except Exception as e:
+        log(f"ERREUR liste des dépendants de {service}: {e}")
+        return []
+
+
 def reset_lidar_usb_and_restart_bringup():
     """Arrête bringup, réinitialise le port USB du LIDAR, puis relance bringup.
 
@@ -136,6 +151,10 @@ def reset_lidar_usb_and_restart_bringup():
 
     authorized = os.path.join(usb_dir, "authorized")
     log(f"Réinitialisation USB du LIDAR: {usb_dir}")
+    # « stop » arrête aussi les services qui ont Requires=rb2-bringup
+    # (rb2-imu-json), mais « start » ne les relance pas : on les note ici
+    # pour les redémarrer après bringup.
+    dependents = active_dependents(BRINGUP_SERVICE)
     systemctl("stop", BRINGUP_SERVICE)
     try:
         write_sysfs(authorized, "0")
@@ -159,6 +178,8 @@ def reset_lidar_usb_and_restart_bringup():
         time.sleep(2.0)
 
     systemctl("start", BRINGUP_SERVICE)
+    for unit in dependents:
+        systemctl("start", unit)
     return True
 
 
