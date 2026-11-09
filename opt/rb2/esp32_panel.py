@@ -4281,6 +4281,90 @@ _rb2_start_slamticks()
 
 
 
+# === RB2 CALER LE NORD - BEGIN ===
+# L'IMU tourne en ACCGYRO (sans magnétomètre) : heading_deg est un cap RELATIF,
+# 0° = orientation du robot au démarrage de rb2-imu-json. L'opérateur indique
+# une fois la direction réelle de l'avant du robot ; on mémorise le décalage
+# pour CETTE session IMU seulement (clé = zéro roulis/tangage, propre à chaque
+# démarrage). Fichier dans /tmp : effacé au reboot, comme le zéro du gyro.
+# heading_deg n'est jamais modifié (le maintien de cap s'en sert tel quel).
+
+RB2_IMU_NORTH_FILE = "/tmp/rb2_imu_north.json"
+
+
+def _rb2_imu_session_key(data):
+    try:
+        z = data.get("zero") or {}
+        return "%.6f|%.6f" % (float(z["roll_deg"]), float(z["pitch_deg"]))
+    except Exception:
+        return None
+
+
+def _rb2_imu_read_data():
+    with open("/tmp/rb2_imu.json", "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def rb2_imu_north_info(data):
+    info = {"calibrated": False, "true_heading_deg": None, "offset_deg": None}
+    try:
+        with open(RB2_IMU_NORTH_FILE, "r", encoding="utf-8") as f:
+            cal = json.load(f)
+        if cal.get("session") != _rb2_imu_session_key(data):
+            return info  # IMU redémarrée depuis : calage périmé
+        offset = float(cal["offset_deg"])
+        rel = float(data["heading_deg"])
+        info.update({
+            "calibrated": True,
+            "offset_deg": offset,
+            "true_heading_deg": (rel + offset) % 360.0,
+            "set_at": cal.get("set_at"),
+        })
+    except Exception:
+        pass
+    return info
+
+
+@app.route("/imu_north", methods=["GET", "POST"])
+def rb2_imu_north_route():
+    try:
+        data = _rb2_imu_read_data()
+    except Exception as e:
+        return jsonify({"ok": False, "error": "IMU illisible: %s" % e}), 503
+
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        if body.get("clear"):
+            try:
+                os.remove(RB2_IMU_NORTH_FILE)
+            except FileNotFoundError:
+                pass
+        else:
+            try:
+                true_deg = float(body.get("true_deg"))
+                rel = float(data["heading_deg"])
+            except Exception:
+                return jsonify({"ok": False, "error": "true_deg invalide"}), 400
+            if not (0.0 <= true_deg < 360.0):
+                return jsonify({"ok": False, "error": "true_deg hors 0-359"}), 400
+            key = _rb2_imu_session_key(data)
+            if key is None:
+                return jsonify({"ok": False, "error": "zéro IMU absent"}), 503
+            cal = {
+                "session": key,
+                "offset_deg": (true_deg - rel) % 360.0,
+                "set_at": time.time(),
+            }
+            tmp = RB2_IMU_NORTH_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cal, f)
+            os.replace(tmp, RB2_IMU_NORTH_FILE)
+
+    return jsonify({"ok": True, "north": rb2_imu_north_info(data)})
+
+# === RB2 CALER LE NORD - END ===
+
+
 @app.route("/imu_json")
 def imu_json_status():
     imu_file = "/tmp/rb2_imu.json"
@@ -4303,7 +4387,8 @@ def imu_json_status():
             "ok": True,
             "age_s": age_s,
             "file": imu_file,
-            "data": data
+            "data": data,
+            "north": rb2_imu_north_info(data),
         })
 
     except Exception as e:
