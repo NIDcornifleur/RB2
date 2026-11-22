@@ -12863,6 +12863,13 @@ def zero_captures_file(kind, filename):
 @app.route("/zero_captures_zip", methods=["POST"])
 def zero_captures_zip():
     data = request.get_json(silent=True) or {}
+    # Envoi par formulaire classique (voir downloadSelected) : liste en JSON
+    # dans le champ « files ».
+    if not data and request.form.get("files"):
+        try:
+            data = {"files": json.loads(request.form["files"])}
+        except Exception:
+            data = {}
     raw_json = json.dumps(data).encode("utf-8")
 
     try:
@@ -13075,35 +13082,50 @@ function selectedFiles() {
   return files;
 }
 
-async function downloadSelected() {
+function downloadSelected() {
   const files = selectedFiles();
   if (!files.length) {
     alert("Aucun fichier coché.");
     return;
   }
 
-  setStatus("Préparation du ZIP... (vidéos : peut prendre 1-2 min, patientez)");
-  const r = await fetch("/zero_captures_zip", {
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({files})
-  });
-
-  if (!r.ok) {
-    const txt = await r.text();
-    setStatus("Erreur ZIP");
-    alert(txt);
-    return;
+  // Formulaire classique soumis PENDANT le clic : Chrome le traite comme un
+  // téléchargement demandé par l'utilisateur (pas de blocage « téléchargement
+  // automatique »), l'écrit directement sur le disque au fur et à mesure
+  // (pas tout en mémoire) et affiche la progression dans sa barre.
+  let frame = document.getElementById("zipFrame");
+  if (!frame) {
+    frame = document.createElement("iframe");
+    frame.id = "zipFrame";
+    frame.name = "zipFrame";
+    frame.style.display = "none";
+    // « load » ne se déclenche que si la réponse est une page (= erreur),
+    // jamais pour un fichier téléchargé.
+    frame.addEventListener("load", () => {
+      let txt = "";
+      try { txt = frame.contentDocument.body.innerText || ""; } catch (e) {}
+      if (txt) {
+        setStatus("Erreur ZIP");
+        alert(txt);
+      }
+    });
+    document.body.appendChild(frame);
   }
 
-  const blob = await r.blob();
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "rb2_captures_selection.zip";
-  document.body.appendChild(a);
-  a.click();
-  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-  setStatus("Téléchargement lancé.");
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = "/zero_captures_zip";
+  form.target = "zipFrame";
+  const input = document.createElement("input");
+  input.type = "hidden";
+  input.name = "files";
+  input.value = JSON.stringify(files);
+  form.appendChild(input);
+  document.body.appendChild(form);
+  form.submit();
+  form.remove();
+
+  setStatus("Téléchargement lancé : suivez la progression dans la barre de téléchargements de Chrome.");
 }
 
 async function deleteSelected() {
