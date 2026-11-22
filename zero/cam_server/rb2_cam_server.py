@@ -569,12 +569,23 @@ def captures_zip():
     if not isinstance(files, list) or not files:
         return jsonify({"ok": False, "error": "Aucun fichier demandé"}), 400
 
+    # Ménage : zips laissés par d'anciennes requêtes (avant ce correctif,
+    # ils n'étaient jamais effacés et s'accumulaient sur la carte SD).
+    for old in CAPTURE_ROOT.glob("rb2_captures_*.zip"):
+        try:
+            old.unlink()
+        except Exception:
+            pass
+
     zip_name = f"rb2_captures_{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
     zip_path = CAPTURE_ROOT / zip_name
 
     added = 0
     try:
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        # ZIP_STORED : jpg/mp4 sont déjà compressés. DEFLATE ne gagnait rien
+        # (291 Mo pour 290 Mo) et prenait ~4 min de CPU sur le Zero, d'où le
+        # délai dépassé côté RB2 (502 « Erreur ZIP »).
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
             for item in files:
                 if not isinstance(item, dict):
                     continue
@@ -596,8 +607,15 @@ def captures_zip():
                 pass
             return jsonify({"ok": False, "error": "Aucun fichier valide dans la sélection"}), 400
 
+        # Ouvre puis efface tout de suite : le fichier reste lisible via le
+        # descripteur pendant l'envoi et disparaît de la carte SD ensuite.
+        fh = open(zip_path, "rb")
+        try:
+            zip_path.unlink()
+        except Exception:
+            pass
         return send_file(
-            str(zip_path),
+            fh,
             mimetype="application/zip",
             as_attachment=True,
             download_name=zip_name,

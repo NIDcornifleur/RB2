@@ -12875,19 +12875,35 @@ def zero_captures_zip():
                 "User-Agent": "RB2-terrain",
             },
         )
-        with urllib.request.urlopen(req, timeout=60.0) as r:
-            raw = r.read()
-            content_type = r.headers.get("Content-Type", "application/zip")
-            disp = r.headers.get("Content-Disposition", 'attachment; filename="rb2_captures_selection.zip"')
-
-        resp = Response(raw, mimetype=content_type)
-        resp.headers["Content-Disposition"] = disp
-        return resp
+        # Le Zero construit tout le zip avant d'envoyer le 1er octet : avec
+        # plusieurs centaines de Mo de vidéos, 60 s ne suffisaient pas (502).
+        # On attend jusqu'à 10 min et on relaie en flux, sans tout charger en RAM.
+        r = urllib.request.urlopen(req, timeout=600.0)
     except urllib.error.HTTPError as e:
         err = e.read().decode("utf-8", errors="replace")
         return jsonify({"ok": False, "error": err}), e.code
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 502
+
+    content_type = r.headers.get("Content-Type", "application/zip")
+    disp = r.headers.get("Content-Disposition", 'attachment; filename="rb2_captures_selection.zip"')
+    length = r.headers.get("Content-Length")
+
+    def generate():
+        try:
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            r.close()
+
+    resp = Response(generate(), mimetype=content_type)
+    resp.headers["Content-Disposition"] = disp
+    if length:
+        resp.headers["Content-Length"] = length
+    return resp
 
 
 @app.route("/zero_captures_delete", methods=["POST"])
@@ -13066,7 +13082,7 @@ async function downloadSelected() {
     return;
   }
 
-  setStatus("Préparation du ZIP...");
+  setStatus("Préparation du ZIP... (vidéos : peut prendre 1-2 min, patientez)");
   const r = await fetch("/zero_captures_zip", {
     method:"POST",
     headers:{"Content-Type":"application/json"},
