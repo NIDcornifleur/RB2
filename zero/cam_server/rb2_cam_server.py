@@ -561,6 +561,31 @@ def captures_file(kind, filename):
     return send_file(str(path), as_attachment=True, download_name=path.name)
 
 
+class _ZipStreamBuffer:
+    """Destination « fichier » non repositionnable pour zipfile : on récupère
+    les octets au fur et à mesure pour les envoyer pendant la construction."""
+
+    def __init__(self):
+        self.chunks = []
+        self.pos = 0
+
+    def write(self, data):
+        self.chunks.append(bytes(data))
+        self.pos += len(data)
+        return len(data)
+
+    def tell(self):
+        return self.pos
+
+    def flush(self):
+        pass
+
+    def drain(self):
+        out = b"".join(self.chunks)
+        self.chunks = []
+        return out
+
+
 @app.route("/captures/zip", methods=["POST"])
 def captures_zip():
     data = request.get_json(silent=True) or {}
@@ -569,60 +594,62 @@ def captures_zip():
     if not isinstance(files, list) or not files:
         return jsonify({"ok": False, "error": "Aucun fichier demandé"}), 400
 
-    # Ménage : zips laissés par d'anciennes requêtes (avant ce correctif,
-    # ils n'étaient jamais effacés et s'accumulaient sur la carte SD).
+    # Ménage : zips laissés sur la carte SD par l'ancienne version.
     for old in CAPTURE_ROOT.glob("rb2_captures_*.zip"):
         try:
             old.unlink()
         except Exception:
             pass
 
-    zip_name = f"rb2_captures_{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
-    zip_path = CAPTURE_ROOT / zip_name
+    selected = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind", ""))
+        filename = str(item.get("filename", ""))
+        try:
+            path = safe_capture_file(kind, filename)
+        except Exception:
+            continue
+        arc_dir = "photos" if kind == "photos" else "videos"
+        selected.append((path, f"{arc_dir}/{path.name}"))
 
-    added = 0
-    try:
-        # ZIP_STORED : jpg/mp4 sont déjà compressés. DEFLATE ne gagnait rien
-        # (291 Mo pour 290 Mo) et prenait ~4 min de CPU sur le Zero, d'où le
-        # délai dépassé côté RB2 (502 « Erreur ZIP »).
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
-            for item in files:
-                if not isinstance(item, dict):
-                    continue
-                kind = str(item.get("kind", ""))
-                filename = str(item.get("filename", ""))
+    if not selected:
+        return jsonify({"ok": False, "error": "Aucun fichier valide dans la sélection"}), 400
+
+    zip_name = f"rb2_captures_{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
+
+    def generate():
+        # Zip construit EN FLUX, sans fichier temporaire : l'envoi commence
+        # tout de suite. ZIP_STORED : jpg/mp4 sont déjà compressés (DEFLATE
+        # ne gagnait rien et prenait ~4 min de CPU sur le Zero).
+        buf = _ZipStreamBuffer()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
+            for path, arcname in selected:
                 try:
-                    path = safe_capture_file(kind, filename)
+                    zinfo = zipfile.ZipInfo.from_file(str(path), arcname=arcname)
+                    zinfo.compress_type = zipfile.ZIP_STORED
+                    with open(path, "rb") as src, z.open(zinfo, "w", force_zip64=True) as dst:
+                        while True:
+                            chunk = src.read(256 * 1024)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                            out = buf.drain()
+                            if out:
+                                yield out
                 except Exception:
                     continue
+                out = buf.drain()
+                if out:
+                    yield out
+        out = buf.drain()
+        if out:
+            yield out
 
-                arc_dir = "photos" if kind == "photos" else "videos"
-                z.write(str(path), arcname=f"{arc_dir}/{path.name}")
-                added += 1
-
-        if added <= 0:
-            try:
-                zip_path.unlink()
-            except Exception:
-                pass
-            return jsonify({"ok": False, "error": "Aucun fichier valide dans la sélection"}), 400
-
-        # Ouvre puis efface tout de suite : le fichier reste lisible via le
-        # descripteur pendant l'envoi et disparaît de la carte SD ensuite.
-        fh = open(zip_path, "rb")
-        try:
-            zip_path.unlink()
-        except Exception:
-            pass
-        return send_file(
-            fh,
-            mimetype="application/zip",
-            as_attachment=True,
-            download_name=zip_name,
-        )
-
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+    resp = Response(generate(), mimetype="application/zip")
+    resp.headers["Content-Disposition"] = f'attachment; filename="{zip_name}"'
+    return resp
 
 
 @app.route("/captures/delete", methods=["POST"])
