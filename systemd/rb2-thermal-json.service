@@ -7,6 +7,9 @@ Type=simple
 User=rj
 WorkingDirectory=/opt/rb2
 Environment=PYTHONUNBUFFERED=1
+# lgpio crée ses fichiers de notification (.lgd-nfy*) dans son dossier de
+# travail : /opt/rb2 appartient à root, donc on les envoie dans /tmp.
+Environment=LG_WD=/tmp
 ExecStart=/usr/bin/python3 /opt/rb2/rb2_thermal_json.py
 Restart=always
 RestartSec=3
