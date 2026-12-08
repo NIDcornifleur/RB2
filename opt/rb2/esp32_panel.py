@@ -12863,6 +12863,13 @@ def zero_captures_file(kind, filename):
 @app.route("/zero_captures_zip", methods=["POST"])
 def zero_captures_zip():
     data = request.get_json(silent=True) or {}
+    # Envoi par formulaire classique (voir downloadSelected) : liste en JSON
+    # dans le champ « files ».
+    if not data and request.form.get("files"):
+        try:
+            data = {"files": json.loads(request.form["files"])}
+        except Exception:
+            data = {}
     raw_json = json.dumps(data).encode("utf-8")
 
     try:
@@ -12875,19 +12882,35 @@ def zero_captures_zip():
                 "User-Agent": "RB2-terrain",
             },
         )
-        with urllib.request.urlopen(req, timeout=60.0) as r:
-            raw = r.read()
-            content_type = r.headers.get("Content-Type", "application/zip")
-            disp = r.headers.get("Content-Disposition", 'attachment; filename="rb2_captures_selection.zip"')
-
-        resp = Response(raw, mimetype=content_type)
-        resp.headers["Content-Disposition"] = disp
-        return resp
+        # Le Zero construit tout le zip avant d'envoyer le 1er octet : avec
+        # plusieurs centaines de Mo de vidéos, 60 s ne suffisaient pas (502).
+        # On attend jusqu'à 10 min et on relaie en flux, sans tout charger en RAM.
+        r = urllib.request.urlopen(req, timeout=600.0)
     except urllib.error.HTTPError as e:
         err = e.read().decode("utf-8", errors="replace")
         return jsonify({"ok": False, "error": err}), e.code
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 502
+
+    content_type = r.headers.get("Content-Type", "application/zip")
+    disp = r.headers.get("Content-Disposition", 'attachment; filename="rb2_captures_selection.zip"')
+    length = r.headers.get("Content-Length")
+
+    def generate():
+        try:
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            r.close()
+
+    resp = Response(generate(), mimetype=content_type)
+    resp.headers["Content-Disposition"] = disp
+    if length:
+        resp.headers["Content-Length"] = length
+    return resp
 
 
 @app.route("/zero_captures_delete", methods=["POST"])
@@ -13059,35 +13082,50 @@ function selectedFiles() {
   return files;
 }
 
-async function downloadSelected() {
+function downloadSelected() {
   const files = selectedFiles();
   if (!files.length) {
     alert("Aucun fichier coché.");
     return;
   }
 
-  setStatus("Préparation du ZIP...");
-  const r = await fetch("/zero_captures_zip", {
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({files})
-  });
-
-  if (!r.ok) {
-    const txt = await r.text();
-    setStatus("Erreur ZIP");
-    alert(txt);
-    return;
+  // Formulaire classique soumis PENDANT le clic : Chrome le traite comme un
+  // téléchargement demandé par l'utilisateur (pas de blocage « téléchargement
+  // automatique »), l'écrit directement sur le disque au fur et à mesure
+  // (pas tout en mémoire) et affiche la progression dans sa barre.
+  let frame = document.getElementById("zipFrame");
+  if (!frame) {
+    frame = document.createElement("iframe");
+    frame.id = "zipFrame";
+    frame.name = "zipFrame";
+    frame.style.display = "none";
+    // « load » ne se déclenche que si la réponse est une page (= erreur),
+    // jamais pour un fichier téléchargé.
+    frame.addEventListener("load", () => {
+      let txt = "";
+      try { txt = frame.contentDocument.body.innerText || ""; } catch (e) {}
+      if (txt) {
+        setStatus("Erreur ZIP");
+        alert(txt);
+      }
+    });
+    document.body.appendChild(frame);
   }
 
-  const blob = await r.blob();
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "rb2_captures_selection.zip";
-  document.body.appendChild(a);
-  a.click();
-  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-  setStatus("Téléchargement lancé.");
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = "/zero_captures_zip";
+  form.target = "zipFrame";
+  const input = document.createElement("input");
+  input.type = "hidden";
+  input.name = "files";
+  input.value = JSON.stringify(files);
+  form.appendChild(input);
+  document.body.appendChild(form);
+  form.submit();
+  form.remove();
+
+  setStatus("Téléchargement lancé : suivez la progression dans la barre de téléchargements de Chrome.");
 }
 
 async function deleteSelected() {
