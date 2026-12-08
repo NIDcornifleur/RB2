@@ -233,7 +233,7 @@ def run_once():
                 bad += 1
                 STATS["bad_frames"] += 1
                 STATS["last_bad"] = time.strftime("%H:%M:%S") + " " + reason
-                print(f"RB2 thermique image rejetée: {reason}", flush=True)
+                print(f"{time.strftime('%H:%M:%S')} RB2 thermique image rejetée: {reason}", flush=True)
                 if reason.startswith("D_READY"):
                     # Après une coupure SPI (parasites des moteurs en roulant), la puce
                     # reste bloquée (STATUS 0x02) : un reset matériel (~0,2 s) la relance
