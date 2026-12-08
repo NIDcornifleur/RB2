@@ -1,0 +1,15 @@
+[Unit]
+Description=RB2 caméra thermique Waveshare 80x62 (MI48) JSON bridge
+After=rb2-bringup.service
+
+[Service]
+Type=simple
+User=rj
+WorkingDirectory=/opt/rb2
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/rb2/rb2_thermal_json.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

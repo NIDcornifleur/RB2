@@ -317,6 +317,7 @@
     <button id="relay2Btn" type="button">RELAIS 2 —</button>
     <span id="linkState" class="pill">Lien —</span>
     <button id="wifiBtn" type="button">Wi‑Fi local —</button>
+    <a id="thermalBtn" class="button orange" href="/thermique" target="rb2_thermique" title="Ouvre l'image thermique dans une fenêtre séparée (à déplacer sur un autre écran)">THERMIQUE</a>
     <a class="button blue" href="/lidar_drive2">LIDAR DRIVE</a>
     <a class="button red" href="/secours">SECOURS</a>
   </header>
@@ -1489,6 +1490,11 @@
 
   async function initialize() {
     bindControls();
+    // Caméra thermique : fenêtre séparée réutilisée (déplaçable sur un autre écran)
+    $("thermalBtn").addEventListener("click", (event) => {
+      const win = window.open("/thermique", "rb2_thermique", "popup,width=960,height=800");
+      if (win) { event.preventDefault(); win.focus(); }
+    });
     paintDrive("stop");
     await syncServerClock(false);
     // Initialisation volontairement séquentielle : aucune rafale de requêtes

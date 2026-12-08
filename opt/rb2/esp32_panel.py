@@ -4465,6 +4465,40 @@ def vl53l5cx_json_status():
         })
 
 
+@app.route("/thermal_json")
+def thermal_json_status():
+    # Caméra thermique 80x62 (rb2_thermal_json.py / rb2-thermal-json.service)
+    thermal_file = "/tmp/rb2_thermal.json"
+
+    if not os.path.exists(thermal_file):
+        return jsonify({
+            "ok": False,
+            "error": "Fichier caméra thermique absent",
+            "file": thermal_file
+        })
+
+    try:
+        st = os.stat(thermal_file)
+        age_s = time.time() - st.st_mtime
+
+        with open(thermal_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        return jsonify({
+            "ok": True,
+            "age_s": age_s,
+            "file": thermal_file,
+            "data": data
+        })
+
+    except Exception as e:
+        return jsonify({
+            "ok": False,
+            "error": str(e),
+            "file": thermal_file
+        })
+
+
 @app.route("/lidar")
 def lidar_status():
     lidar_file = "/tmp/rb2_lidar.json"
@@ -18522,6 +18556,32 @@ def rb2_terrain4_page():
     response = Response(html, mimetype="text/html")
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     response.headers["X-RB2-Page"] = "terrain4-standalone"
+    return response
+
+
+# Caméra thermique : page autonome (fenêtre séparée ouverte par le bouton
+# THERMIQUE de terrain4). Données : /thermal_json.
+RB2_THERMIQUE_HTML_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "thermique.html",
+)
+
+
+@app.route("/thermique")
+def rb2_thermique_page():
+    try:
+        with open(RB2_THERMIQUE_HTML_PATH, "r", encoding="utf-8") as source:
+            html = source.read()
+    except OSError as exc:
+        return Response(
+            "Page thermique indisponible : " + str(exc),
+            status=500,
+            mimetype="text/plain",
+        )
+
+    response = Response(html, mimetype="text/html")
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    response.headers["X-RB2-Page"] = "thermique"
     return response
 
 

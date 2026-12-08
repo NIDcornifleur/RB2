@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RB2 — Thermique</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #12171c; color: #d8e0e6;
+                 font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    body { display: grid; grid-template-rows: auto 1fr auto; height: 100vh; }
+    .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 10px;
+           background: #1b2229; border-bottom: 1px solid #2c3640; }
+    .bar.bottom { border-top: 1px solid #2c3640; border-bottom: 0; }
+    .title { font-weight: 800; margin-right: auto; }
+    .pill { padding: 6px 10px; border: 1px solid #485562; border-radius: 8px; background: #222a32;
+            font-size: 15px; font-weight: 800; white-space: nowrap; }
+    .pill.ok { border-color: #29954d; color: #8ff0ae; }
+    .pill.warn { border-color: #bd741b; color: #ffd08a; }
+    .pill.hot { border-color: #c93b4e; color: #ff9ba8; }
+    button { min-height: 34px; padding: 6px 12px; border: 1px solid #485562; border-radius: 8px;
+             background: #2a343e; color: #fff; font-weight: 800; cursor: pointer; }
+    button.active { background: #1f6f43; border-color: #29954d; }
+    .stage { position: relative; min-height: 0; display: flex; align-items: center;
+             justify-content: center; padding: 8px; gap: 10px; }
+    #thermal { display: block; background: #000; border-radius: 6px; cursor: crosshair; }
+    #scale { display: block; border-radius: 4px; }
+    .scale-col { display: grid; grid-template-rows: auto 1fr auto; gap: 4px; height: 100%;
+                 font-size: 14px; font-weight: 800; text-align: center; }
+    #state { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+             padding: 10px 16px; border-radius: 8px; background: rgba(0, 0, 0, .7);
+             font-weight: 800; display: none; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <span class="title">RB2 — Caméra thermique 80×62</span>
+    <span id="pCentre" class="pill">Centre —</span>
+    <span id="pMax" class="pill">Max —</span>
+    <span id="pMin" class="pill">Min —</span>
+    <span id="pMean" class="pill">Moyenne —</span>
+  </div>
+
+  <div class="stage" id="stage">
+    <canvas id="thermal" title="Survoler ou cliquer pour lire la température d'un point"></canvas>
+    <div class="scale-col" id="scaleCol">
+      <span id="sMax">—</span>
+      <canvas id="scale" width="18" height="256"></canvas>
+      <span id="sMin">—</span>
+    </div>
+    <span id="state">connexion…</span>
+  </div>
+
+  <div class="bar bottom">
+    <span id="pPoint" class="pill">Point : survoler l'image</span>
+    <span style="margin-right:auto"></span>
+    <button id="palIron" class="active" type="button">FER</button>
+    <button id="palGray" type="button">GRIS</button>
+    <button id="pauseBtn" type="button">FIGER</button>
+    <span id="pErr" class="pill" title="Images rejetées (liaison SPI) depuis le démarrage du service">Erreurs —</span>
+    <span id="pLink" class="pill">Lien —</span>
+  </div>
+
+<script>
+"use strict";
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const POLL_MS = 500, MAX_AGE_S = 5;
+  const PALETTES = {
+    iron: [[0, 0, 0, 0], [0.2, 70, 0, 120], [0.4, 180, 0, 110], [0.6, 240, 70, 0],
+           [0.8, 255, 190, 0], [1, 255, 255, 230]],
+    gray: [[0, 0, 0, 0], [1, 255, 255, 255]],
+  };
+  const st = {last: null, paused: false, palette: "iron", lut: null, point: null, fails: 0};
+
+  function buildLut(stops) {
+    const lut = new Uint8ClampedArray(256 * 3);
+    for (let i = 0; i < 256; i++) {
+      const t = i / 255;
+      let k = 0;
+      while (k < stops.length - 2 && t > stops[k + 1][0]) k++;
+      const a = stops[k], b = stops[k + 1], f = (t - a[0]) / (b[0] - a[0]);
+      for (let c = 0; c < 3; c++) lut[i * 3 + c] = a[c + 1] + f * (b[c + 1] - a[c + 1]);
+    }
+    return lut;
+  }
+
+  function setPill(id, text, cls) {
+    const el = $(id);
+    el.textContent = text;
+    el.className = "pill" + (cls ? " " + cls : "");
+  }
+
+  function decode(d) {
+    const raw = atob(d.pixels_u8_b64);
+    if (raw.length !== d.width * d.height) return null;
+    const px = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) px[i] = raw.charCodeAt(i);
+    return px;
+  }
+
+  function tempAt(d, v) {
+    return d.tmin_c + v * (Math.max(d.tmax_c - d.tmin_c, 0.1) / 255);
+  }
+
+  function drawScale() {
+    const c = $("scale"), ctx = c.getContext("2d");
+    const img = ctx.createImageData(c.width, 256);
+    for (let y = 0; y < 256; y++) {
+      const v = (255 - y) * 3;
+      for (let x = 0; x < c.width; x++) {
+        const o = (y * c.width + x) * 4;
+        img.data[o] = st.lut[v]; img.data[o + 1] = st.lut[v + 1]; img.data[o + 2] = st.lut[v + 2];
+        img.data[o + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  function layout() {
+    const stage = $("stage"), canvas = $("thermal"), scale = $("scale");
+    const availW = stage.clientWidth - 16 - 60, availH = stage.clientHeight - 16;
+    const k = Math.max(1, Math.min(availW / 80, availH / 62));
+    canvas.style.width = Math.floor(80 * k) + "px";
+    canvas.style.height = Math.floor(62 * k) + "px";
+    scale.style.width = "18px";
+    scale.style.height = Math.max(60, Math.floor(62 * k) - 50) + "px";
+  }
+
+  function draw() {
+    const d = st.last;
+    if (!d) return;
+    const px = decode(d);
+    if (!px) return;
+    const w = d.width, h = d.height, canvas = $("thermal");
+    const off = document.createElement("canvas");
+    off.width = w; off.height = h;
+    const octx = off.getContext("2d"), img = octx.createImageData(w, h);
+    for (let i = 0; i < w * h; i++) {
+      const v = px[i] * 3;
+      img.data[i * 4] = st.lut[v]; img.data[i * 4 + 1] = st.lut[v + 1];
+      img.data[i * 4 + 2] = st.lut[v + 2]; img.data[i * 4 + 3] = 255;
+    }
+    octx.putImageData(img, 0, 0);
+    const dpr = window.devicePixelRatio || 1;
+    const cw = canvas.clientWidth, ch = canvas.clientHeight;
+    if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+      canvas.width = Math.round(cw * dpr); canvas.height = Math.round(ch * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(off, 0, 0, cw, ch);
+    const sx = cw / w, sy = ch / h;
+    // Croix centrale
+    ctx.lineWidth = 2; ctx.strokeStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.moveTo(cw / 2 - 12, ch / 2); ctx.lineTo(cw / 2 + 12, ch / 2);
+    ctx.moveTo(cw / 2, ch / 2 - 12); ctx.lineTo(cw / 2, ch / 2 + 12);
+    ctx.stroke();
+    // Point le plus chaud
+    ctx.strokeStyle = "#00e5ff";
+    ctx.beginPath(); ctx.arc((d.hot_x + 0.5) * sx, (d.hot_y + 0.5) * sy, 10, 0, Math.PI * 2); ctx.stroke();
+    // Point lu par l'utilisateur
+    if (st.point) {
+      const [x, y] = st.point;
+      ctx.strokeStyle = "#7CFC00";
+      ctx.strokeRect(x * sx, y * sy, sx, sy);
+      setPill("pPoint", `Point (${x},${y}) : ${tempAt(d, px[y * w + x]).toFixed(1)} °C`);
+    }
+    $("sMax").textContent = d.tmax_c.toFixed(1) + " °C";
+    $("sMin").textContent = d.tmin_c.toFixed(1) + " °C";
+  }
+
+  function showStats(d) {
+    setPill("pCentre", "Centre " + d.tcentre_c.toFixed(1) + " °C", "ok");
+    setPill("pMax", "Max " + d.tmax_c.toFixed(1) + " °C", "hot");
+    setPill("pMin", "Min " + d.tmin_c.toFixed(1) + " °C");
+    setPill("pMean", "Moyenne " + d.tmean_c.toFixed(1) + " °C");
+    if (typeof d.bad_frames === "number") {
+      const tot = d.bad_frames + d.good_frames;
+      setPill("pErr", "Erreurs " + d.bad_frames + "/" + tot + (d.resets > 1 ? " · resets " + (d.resets - 1) : ""),
+              d.bad_frames ? "warn" : "ok");
+      $("pErr").title = d.last_bad ? "Dernière : " + d.last_bad : "Aucune image rejetée";
+    }
+  }
+
+  async function refresh() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const r = await fetch("/thermal_json", {cache: "no-store", signal: controller.signal});
+      const j = await r.json();
+      if (!j || j.ok === false) throw new Error(j && j.error || "réponse invalide");
+      if (j.age_s > MAX_AGE_S) throw new Error("données figées (" + Math.round(j.age_s) + " s)");
+      if (!j.data || j.data.ok !== true) throw new Error((j.data && j.data.error) || "caméra en erreur");
+      st.fails = 0;
+      setPill("pLink", "Lien OK", "ok");
+      $("state").style.display = "none";
+      if (!st.paused) { st.last = j.data; showStats(j.data); draw(); }
+    } catch (e) {
+      st.fails += 1;
+      setPill("pLink", "Lien ?", "warn");
+      if (st.fails >= 3) {
+        $("state").textContent = "Caméra thermique indisponible : " + (e.name === "AbortError" ? "délai dépassé" : e.message);
+        $("state").style.display = "block";
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function loop() {
+    if (!document.hidden) await refresh();
+    setTimeout(loop, POLL_MS);
+  }
+
+  function setPalette(name) {
+    st.palette = name;
+    st.lut = buildLut(PALETTES[name]);
+    $("palIron").classList.toggle("active", name === "iron");
+    $("palGray").classList.toggle("active", name === "gray");
+    try { localStorage.setItem("rb2ThermalPalette", name); } catch (_) {}
+    drawScale(); draw();
+  }
+
+  function pointFromEvent(ev) {
+    const d = st.last;
+    if (!d) return null;
+    const r = $("thermal").getBoundingClientRect();
+    const x = Math.floor((ev.clientX - r.left) / r.width * d.width);
+    const y = Math.floor((ev.clientY - r.top) / r.height * d.height);
+    if (x < 0 || y < 0 || x >= d.width || y >= d.height) return null;
+    return [x, y];
+  }
+
+  $("thermal").addEventListener("pointermove", (ev) => { st.point = pointFromEvent(ev); draw(); });
+  $("thermal").addEventListener("pointerdown", (ev) => { st.point = pointFromEvent(ev); draw(); });
+  $("thermal").addEventListener("pointerleave", () => {
+    st.point = null; setPill("pPoint", "Point : survoler l'image"); draw();
+  });
+  $("palIron").addEventListener("click", () => setPalette("iron"));
+  $("palGray").addEventListener("click", () => setPalette("gray"));
+  $("pauseBtn").addEventListener("click", () => {
+    st.paused = !st.paused;
+    $("pauseBtn").textContent = st.paused ? "REPRENDRE" : "FIGER";
+    $("pauseBtn").classList.toggle("active", st.paused);
+  });
+  window.addEventListener("resize", () => { layout(); draw(); });
+
+  let saved = "iron";
+  try { saved = localStorage.getItem("rb2ThermalPalette") || "iron"; } catch (_) {}
+  setPalette(PALETTES[saved] ? saved : "iron");
+  layout();
+  loop();
+})();
+</script>
+</body>
+</html>
