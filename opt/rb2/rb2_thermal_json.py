@@ -53,7 +53,8 @@ NBYTES = NPIX * 2
 PERIOD_S = 0.5                  # 2 images/s publiées
 DRDY_TIMEOUT_S = 0.5              # normal : ~0,17 s
 DISCARD_AFTER_RESET = 1         # première image après reset parfois invalide
-ROTATE_180 = True               # caméra montée tête en bas sur RB2 (vérifié 2026-12-08)
+FLIP_V = True                   # orientation de montage sur RB2 : retournement haut/bas seul
+FLIP_H = False                  # (rotation 180° = les deux : gauche/droite était alors inversé)
 EMA_ALPHA = 0.5                 # lissage temporel léger (bruit brut ~1,5 °C)
 T_MIN_OK = -40.0                # plage plausible du capteur (°C)
 T_MAX_OK = 400.0
@@ -180,7 +181,11 @@ class MI48:
         c = (w.astype(np.float32) / 10.0 - 273.15).reshape(HEIGHT, WIDTH)
         if not frame_is_valid(c):
             return None, f"valeurs hors plage ({c.min():.1f} à {c.max():.1f} °C)"
-        return (np.rot90(c, 2) if ROTATE_180 else c), None
+        if FLIP_V:
+            c = c[::-1, :]
+        if FLIP_H:
+            c = c[:, ::-1]
+        return np.ascontiguousarray(c), None
 
 
 def frame_is_valid(c):
