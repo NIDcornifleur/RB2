@@ -317,6 +317,7 @@
     <button id="relay2Btn" type="button">RELAIS 2 —</button>
     <span id="linkState" class="pill">Lien —</span>
     <button id="wifiBtn" type="button">Wi‑Fi local —</button>
+    <a id="thermalBtn" class="button orange" href="/thermique" target="rb2_thermique" title="Ouvre l'image thermique dans une fenêtre séparée (à déplacer sur un autre écran)">THERMIQUE</a>
     <a class="button blue" href="/lidar_drive2">LIDAR DRIVE</a>
     <a class="button red" href="/secours">SECOURS</a>
   </header>
@@ -348,6 +349,9 @@
               <span id="infoCeil" class="pill">PLAFOND —</span>
             </div>
             <canvas id="infoTiltCanvas" class="tilt-canvas" title="Horizon artificiel (IMU BNO055)"></canvas>
+            <div class="button-row one">
+              <button id="northBtn" type="button" title="Indiquer la direction réelle de l'avant du robot">CALER LE NORD</button>
+            </div>
           </div>
           <!-- INFO-PANEL:END -->
         </div>
@@ -1162,7 +1166,57 @@
     bar("ROULIS", roll, h * .30);
     bar("TANGAGE", pitch, h * .62);
     ctx.fillStyle = "#aab5bf"; ctx.font = "bold 11px Arial"; ctx.textAlign = "left";
-    ctx.fillText(d ? "CAP " + Math.round(d.heading) + "°" : "IMU ?", x0, h - 8);
+    let capText = "IMU ?";
+    if (d && Number.isFinite(d.trueHeading)) {
+      capText = "CAP " + (Math.round(d.trueHeading) % 360) + "° " + compassPoint(d.trueHeading);
+    } else if (d) {
+      capText = "CAP RELATIF " + Math.round(d.heading) + "°";
+    }
+    ctx.fillText(capText, x0, h - 8);
+  }
+
+  // Cap géographique : l'IMU n'a pas de magnétomètre, on cale le nord à la main.
+  const COMPASS_POINTS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+                          "S", "SSO", "SO", "OSO", "O", "ONO", "NO", "NNO"];
+
+  function compassPoint(deg) {
+    return COMPASS_POINTS[Math.round((((deg % 360) + 360) % 360) / 22.5) % 16];
+  }
+
+  function parseHeadingInput(text) {
+    const t = String(text).trim().toUpperCase().replace(/W/g, "O").replace(/°/g, "");
+    const i = COMPASS_POINTS.indexOf(t);
+    if (i >= 0) return i * 22.5;
+    if (!/^\d+([.,]\d+)?$/.test(t)) return null;
+    const v = Number(t.replace(",", "."));
+    return (v >= 0 && v < 360) ? v : null;
+  }
+
+  async function calibrateNorth() {
+    const answer = window.prompt(
+      "Direction réelle de l'AVANT du robot ?\n" +
+      "Degrés (0 = nord, 90 = est, 180 = sud, 270 = ouest) ou point cardinal (N, NE, SSO…).\n" +
+      "Tapez X pour revenir au cap relatif.");
+    if (answer === null || !answer.trim()) return;
+    const clear = answer.trim().toUpperCase() === "X";
+    const value = clear ? null : parseHeadingInput(answer);
+    if (!clear && value === null) {
+      log("Caler le nord : valeur invalide « " + answer + " ».");
+      return;
+    }
+    try {
+      const data = await fetchJson("/imu_north", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(clear ? {clear: true} : {true_deg: value})
+      }, 3000);
+      if (!data.ok) throw new Error(data.error || "refus");
+      log(clear ? "Cap relatif rétabli."
+                : "Nord calé : avant du robot = " + Math.round(value) + "° " + compassPoint(value) + ".");
+      await infoRefreshTilt();
+    } catch (error) {
+      log("Caler le nord impossible : " + error.message);
+    }
   }
 
   async function infoRefreshTilt() {
@@ -1171,7 +1225,9 @@
       const d = j && j.data;
       if (!j || j.ok === false || !d || j.age_s > INFO.maxAgeS
           || !Number.isFinite(d.roll_deg) || !Number.isFinite(d.pitch_deg)) throw new Error("imu");
-      TILT.last = {roll: d.roll_deg, pitch: d.pitch_deg, heading: d.heading_deg};
+      const north = j.north || {};
+      TILT.last = {roll: d.roll_deg, pitch: d.pitch_deg, heading: d.heading_deg,
+                   trueHeading: north.calibrated ? north.true_heading_deg : null};
     } catch (_) {
       TILT.last = null;
     }
@@ -1380,6 +1436,7 @@
     $("panRightBtn").addEventListener("click", () => void movePan(5));
     $("tiltUpBtn").addEventListener("click", () => void moveTilt(5));
     $("tiltDownBtn").addEventListener("click", () => void moveTilt(-5));
+    $("northBtn").addEventListener("click", () => void calibrateNorth());
     $("centerPtBtn").addEventListener("click", () => void centerPanTilt());
     $("tiltHighBtn").addEventListener("click", () => {
       state.tilt = 145;
@@ -1433,6 +1490,11 @@
 
   async function initialize() {
     bindControls();
+    // Caméra thermique : fenêtre séparée réutilisée (déplaçable sur un autre écran)
+    $("thermalBtn").addEventListener("click", (event) => {
+      const win = window.open("/thermique", "rb2_thermique", "popup,width=960,height=800");
+      if (win) { event.preventDefault(); win.focus(); }
+    });
     paintDrive("stop");
     await syncServerClock(false);
     // Initialisation volontairement séquentielle : aucune rafale de requêtes

@@ -432,6 +432,154 @@ def rb2_is_stop_drive(command_text):
     return parsed is not None and parsed[0] == 0 and parsed[1] == 0
 
 
+# --- MAINTIEN DE CAP AU GYROSCOPE (AVANCE / RECUL) ---
+# La conduite est en boucle ouverte (« d v,v » = même PWM des deux côtés) et
+# RB2 tire à droite : moteurs gauches ~2 % plus rapides (mesuré 2026-10-06 :
+# 1,5 po de dérive sur 6 pi). Pendant une ligne droite (gauche == droite),
+# on retient le cap BNO055 du début et on corrige gauche/droite à chaque
+# impulsion (~280 ms) pour le garder.
+#
+# Cap BNO055 : sens horaire positif (tourner à droite fait monter le cap).
+# err > 0 = RB2 a tourné à droite -> il faut tourner à gauche -> droite plus
+# vite que gauche. Rotation ∝ (droite - gauche) dans les deux sens de marche,
+# donc gauche = v - c, droite = v + c vaut pour AVANCE comme pour RECUL.
+RB2_HEADING_HOLD_ENABLED = True
+RB2_HEADING_HOLD_KP = 1.5            # % de correction par degré d'écart
+# Terme intégral : sans lui, un écart de ~0,8° restait tout le trajet (essai
+# 14 pi : 2,5 po de dérive, la correction P de 1 % ne faisait que le figer).
+# Il est mémorisé d'une ligne droite à l'autre (une valeur pour AVANCE, une
+# pour RECUL) : RB2 « apprend » son biais (~1 %) et le compense dès le départ.
+RB2_HEADING_HOLD_KI = 0.25           # % par degré·seconde (0,5 dépassait : 2 po à gauche sur 14 pi)
+RB2_HEADING_HOLD_MAX_PCT = 8         # correction maximale, en %
+RB2_HEADING_HOLD_DEADBAND_DEG = 0.2
+# Au-delà de cet écart, ce n'est plus un biais des moteurs mais un obstacle
+# (essai RECUL : frottement contre le mur, -10°, intégrale saturée à -32) :
+# on corrige encore, mais on n'apprend pas.
+RB2_HEADING_HOLD_LEARN_MAX_DEG = 3.0
+RB2_HEADING_HOLD_GAP_S = 0.8         # pause plus longue -> nouvelle ligne droite
+RB2_HEADING_HOLD_IMU_MAX_AGE_S = 0.6
+RB2_HEADING_HOLD_IMU_FILE = "/tmp/rb2_imu.json"
+
+RB2_HEADING_HOLD_LOCK = threading.Lock()
+RB2_HEADING_HOLD_STATE = {
+    "target_deg": None,
+    "speed": None,
+    "last_time": 0.0,
+    "heading_deg": None,
+    "error_deg": None,
+    "correction_pct": 0,
+    "sent": None,
+    "reason": "jamais utilisé",
+    # Intégrale (degré·seconde) apprise, par sens de marche.
+    "integral": {"avance": 0.0, "recul": 0.0},
+}
+
+
+def _rb2_heading_hold_read_imu():
+    """Cap BNO055 frais en degrés, ou None (fichier absent, vieux ou ok=false)."""
+    try:
+        with open(RB2_HEADING_HOLD_IMU_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("ok") is not True:
+            return None
+        if time.time() - float(d.get("stamp") or 0.0) > RB2_HEADING_HOLD_IMU_MAX_AGE_S:
+            return None
+        h = float(d.get("heading_deg"))
+        return h if h == h and abs(h) != float("inf") else None
+    except Exception:
+        return None
+
+
+def rb2_heading_hold_apply(left, right):
+    """Renvoie (gauche, droite) corrigés pour garder le cap en ligne droite.
+
+    Ne touche à rien hors ligne droite (virages, STOP), si le gyroscope n'est
+    pas frais, ou si le maintien est désactivé : dans ces cas, le cap cible
+    est oublié et la prochaine ligne droite repart du cap du moment.
+    """
+    now = time.time()
+    with RB2_HEADING_HOLD_LOCK:
+        st = RB2_HEADING_HOLD_STATE
+
+        def passthrough(reason):
+            st["target_deg"] = None
+            st["speed"] = None
+            st["correction_pct"] = 0
+            st["error_deg"] = None
+            st["sent"] = (left, right)
+            st["reason"] = reason
+            return left, right
+
+        if not RB2_HEADING_HOLD_ENABLED:
+            return passthrough("désactivé")
+        if left != right or left == 0:
+            return passthrough("pas en ligne droite")
+
+        heading = _rb2_heading_hold_read_imu()
+        if heading is None:
+            return passthrough("gyroscope indisponible ou trop vieux")
+        st["heading_deg"] = heading
+
+        sens = "avance" if left > 0 else "recul"
+        limit = min(RB2_HEADING_HOLD_MAX_PCT, abs(left) - 1)   # jamais inverser une roue
+        i_max = RB2_HEADING_HOLD_MAX_PCT / RB2_HEADING_HOLD_KI  # anti-emballement
+
+        new_segment = (
+            st["target_deg"] is None
+            or st["speed"] != left
+            or now - st["last_time"] > RB2_HEADING_HOLD_GAP_S
+        )
+        dt = 0.0 if new_segment else min(now - st["last_time"], RB2_HEADING_HOLD_GAP_S)
+        st["last_time"] = now
+        if new_segment:
+            st["target_deg"] = heading
+            st["speed"] = left
+            st["error_deg"] = 0.0
+            # On repart avec le biais appris (terme intégral seul).
+            c = int(round(max(-limit, min(limit, RB2_HEADING_HOLD_KI * st["integral"][sens]))))
+            new_left = max(-100, min(100, left - c))
+            new_right = max(-100, min(100, right + c))
+            st["correction_pct"] = c
+            st["sent"] = (new_left, new_right)
+            st["reason"] = "nouvelle ligne droite, cap retenu"
+            return new_left, new_right
+
+        err = heading - st["target_deg"]
+        while err > 180.0:
+            err -= 360.0
+        while err < -180.0:
+            err += 360.0
+        st["error_deg"] = round(err, 2)
+
+        integ = st["integral"][sens]
+        p_term = 0.0 if abs(err) < RB2_HEADING_HOLD_DEADBAND_DEG else RB2_HEADING_HOLD_KP * err
+        saturated = abs(p_term + RB2_HEADING_HOLD_KI * integ) >= limit
+        if abs(err) <= RB2_HEADING_HOLD_LEARN_MAX_DEG and not saturated:
+            integ = max(-i_max, min(i_max, integ + err * dt))
+            st["integral"][sens] = integ
+
+        c = int(round(max(-limit, min(limit, p_term + RB2_HEADING_HOLD_KI * integ))))
+
+        new_left = max(-100, min(100, left - c))
+        new_right = max(-100, min(100, right + c))
+        st["correction_pct"] = c
+        st["sent"] = (new_left, new_right)
+        st["reason"] = "correction" if c else "dans la tolérance"
+        return new_left, new_right
+
+
+def rb2_heading_hold_snapshot():
+    with RB2_HEADING_HOLD_LOCK:
+        snap = dict(RB2_HEADING_HOLD_STATE)
+    snap["enabled"] = RB2_HEADING_HOLD_ENABLED
+    snap["kp"] = RB2_HEADING_HOLD_KP
+    snap["ki"] = RB2_HEADING_HOLD_KI
+    snap["integral"] = {k: round(v, 2) for k, v in snap["integral"].items()}
+    snap["max_pct"] = RB2_HEADING_HOLD_MAX_PCT
+    snap["age_s"] = round(time.time() - snap["last_time"], 2) if snap["last_time"] else None
+    return snap
+
+
 # --- Journalisation des commandes moteur dans la trace active ---
 TRACE_DIR = "/opt/rb2/traces"
 TRACE_PID_FILE = "/tmp/rb2_trace_passive.pid"
@@ -845,12 +993,20 @@ def rb2_safe_drive_send(command_text, data):
         except Exception:
             pass
 
+    # Maintien de cap en ligne droite (gauche == droite) : corrige la dérive.
+    sent_left, sent_right = parsed
+    try:
+        sent_left, sent_right = rb2_heading_hold_apply(parsed[0], parsed[1])
+    except Exception:
+        sent_left, sent_right = parsed
+    sent_command = f"d{sent_left},{sent_right}"
+
     # Pour les commandes moteur, ne pas attendre une réponse série.
     # Cela évite d'empiler les requêtes Flask pendant la conduite.
-    result = esp32.send(command_text, wait=0.0)
+    result = esp32.send(sent_command, wait=0.0)
     drive_file = rb2_log_drive_command_to_trace(
-        command_text, parsed[0], parsed[1], seq=seq, token=token, age_ms=age_ms,
-        note="stop" if is_stop else "drive"
+        sent_command, sent_left, sent_right, seq=seq, token=token, age_ms=age_ms,
+        note="stop" if is_stop else ("drive cap" if sent_command != command_text else "drive")
     )
     if drive_file:
         result["trace_drive_file"] = os.path.basename(drive_file)
@@ -858,7 +1014,14 @@ def rb2_safe_drive_send(command_text, data):
     result["drive_token"] = token
     result["age_ms"] = age_ms
     result["drive_safety"] = "commande moteur acceptée"
+    if sent_command != command_text:
+        result["heading_hold"] = {"requested": command_text, "sent": sent_command}
     return result
+
+
+@app.route("/heading_hold_status", methods=["GET"])
+def rb2_heading_hold_status():
+    return jsonify(dict(rb2_heading_hold_snapshot(), ok=True))
 
 
 # --- SUIVRE TRACE : suivi réel par odométrie encodeurs ---
@@ -4002,8 +4165,204 @@ _rb2_start_odo()
 
 # === RB2 ODOMÈTRE SERVEUR - END ===
 
+# === RB2 TICKS SLAM - BEGIN ===
+# Alimente /tmp/rb2_wheel_ticks.json (-> /wheel_ticks -> rb2_odometry -> /odom +
+# TF odom->base_link) pendant que rb2-slam.service tourne.
+#
+# Sans ça, slam_toolbox rejette TOUS les scans (« Message Filter dropping message
+# ... queue is full » : pas de TF odom) et /map ne publie jamais rien -> SAUVEG.
+# échoue « aucun message /map reçu ». Le fichier n'était écrit que par la route
+# /encoders, que /lidar_drive2 n'appelle plus depuis l'odomètre serveur
+# (dd956aa) ; le firmware ESP32 n'émet pas les lignes compactes « ENC ... »
+# prévues par rb2_esp32.py.
+#
+# Lit « enc » ~10 fois/s, seulement si le SLAM est actif, et jamais pendant un
+# SUIVRE TRACE/RETOUR (le worker lit déjà les encodeurs et écrit le fichier).
+
+import subprocess as _rb2_slamticks_subprocess
+import threading as _rb2_slamticks_threading
+
+RB2_SLAM_TICKS_PERIOD_S = 0.1
+RB2_SLAM_TICKS_SEND_WAIT_S = 0.08
+RB2_SLAM_TICKS_CHECK_S = 2.0
+
+_rb2_slamticks_started = False
+_rb2_slamticks_state = {"slam_active": False, "checked": 0.0, "writes": 0, "misses": 0}
 
 
+def _rb2_slamticks_slam_active():
+    now = time.time()
+    if now - _rb2_slamticks_state["checked"] >= RB2_SLAM_TICKS_CHECK_S:
+        try:
+            r = _rb2_slamticks_subprocess.run(
+                ["systemctl", "is-active", "--quiet", "rb2-slam.service"],
+                timeout=3,
+                check=False,
+            )
+            _rb2_slamticks_state["slam_active"] = (r.returncode == 0)
+        except Exception:
+            _rb2_slamticks_state["slam_active"] = False
+        _rb2_slamticks_state["checked"] = now
+    return _rb2_slamticks_state["slam_active"]
+
+
+def _rb2_slamticks_last_block(lines):
+    """Valeurs du DERNIER bloc « ENCODEURS RB2 » complet de lines, sinon None.
+
+    On ne peut pas se fier à send()["lines"] : RB2ESP32.send() découpe
+    last_lines[start_index:], toujours vide une fois le tampon (200 lignes)
+    plein. Et parse_encoders_from_text prend le PREMIER bloc trouvé (le plus
+    vieux) : on isole donc le dernier nous-mêmes.
+    """
+    for i in range(len(lines) - 1, -1, -1):
+        if "ENCODEURS RB2" in str(lines[i]):
+            block = lines[i:i + 5]
+            values = parse_encoders_from_lines(block)
+            if all(values.get(k) is not None for k in ("FL", "FR", "RR", "RL")):
+                return values
+    return None
+
+
+def _rb2_slamticks_tick():
+    if not _rb2_slamticks_slam_active():
+        return
+    try:
+        if rb2_trace_follow_is_running():
+            return
+    except Exception:
+        pass
+    # Comme l'odomètre : ne jamais (re)ouvrir le port série depuis un fil de fond.
+    try:
+        if not (esp32.ser and getattr(esp32.ser, "is_open", False)):
+            return
+    except Exception:
+        return
+
+    esp32.send("enc", wait=RB2_SLAM_TICKS_SEND_WAIT_S)
+    values = _rb2_slamticks_last_block(esp32.get_last_lines(20))
+    if values is None:
+        # Pas de bloc complet : surtout ne pas écrire de 0 à la place d'une
+        # roue (rb2_write_wheel_ticks_json fait « or 0 »), l'odométrie bondirait.
+        _rb2_slamticks_state["misses"] += 1
+        return
+
+    if rb2_write_wheel_ticks_json(values):
+        _rb2_slamticks_state["writes"] += 1
+
+
+def _rb2_slamticks_loop():
+    while True:
+        try:
+            _rb2_slamticks_tick()
+        except Exception:
+            pass
+        time.sleep(RB2_SLAM_TICKS_PERIOD_S)
+
+
+def _rb2_start_slamticks():
+    global _rb2_slamticks_started
+    if _rb2_slamticks_started:
+        return
+    _rb2_slamticks_started = True
+    t = _rb2_slamticks_threading.Thread(target=_rb2_slamticks_loop, name="rb2-ticks-slam", daemon=True)
+    t.start()
+
+
+@app.route("/slam_ticks_status", methods=["GET"])
+def rb2_slam_ticks_status():
+    return jsonify(dict(_rb2_slamticks_state, ok=True))
+
+
+_rb2_start_slamticks()
+
+# === RB2 TICKS SLAM - END ===
+
+
+
+
+
+# === RB2 CALER LE NORD - BEGIN ===
+# L'IMU tourne en ACCGYRO (sans magnétomètre) : heading_deg est un cap RELATIF,
+# 0° = orientation du robot au démarrage de rb2-imu-json. L'opérateur indique
+# une fois la direction réelle de l'avant du robot ; on mémorise le décalage
+# pour CETTE session IMU seulement (clé = zéro roulis/tangage, propre à chaque
+# démarrage). Fichier dans /tmp : effacé au reboot, comme le zéro du gyro.
+# heading_deg n'est jamais modifié (le maintien de cap s'en sert tel quel).
+
+RB2_IMU_NORTH_FILE = "/tmp/rb2_imu_north.json"
+
+
+def _rb2_imu_session_key(data):
+    try:
+        z = data.get("zero") or {}
+        return "%.6f|%.6f" % (float(z["roll_deg"]), float(z["pitch_deg"]))
+    except Exception:
+        return None
+
+
+def _rb2_imu_read_data():
+    with open("/tmp/rb2_imu.json", "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def rb2_imu_north_info(data):
+    info = {"calibrated": False, "true_heading_deg": None, "offset_deg": None}
+    try:
+        with open(RB2_IMU_NORTH_FILE, "r", encoding="utf-8") as f:
+            cal = json.load(f)
+        if cal.get("session") != _rb2_imu_session_key(data):
+            return info  # IMU redémarrée depuis : calage périmé
+        offset = float(cal["offset_deg"])
+        rel = float(data["heading_deg"])
+        info.update({
+            "calibrated": True,
+            "offset_deg": offset,
+            "true_heading_deg": (rel + offset) % 360.0,
+            "set_at": cal.get("set_at"),
+        })
+    except Exception:
+        pass
+    return info
+
+
+@app.route("/imu_north", methods=["GET", "POST"])
+def rb2_imu_north_route():
+    try:
+        data = _rb2_imu_read_data()
+    except Exception as e:
+        return jsonify({"ok": False, "error": "IMU illisible: %s" % e}), 503
+
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        if body.get("clear"):
+            try:
+                os.remove(RB2_IMU_NORTH_FILE)
+            except FileNotFoundError:
+                pass
+        else:
+            try:
+                true_deg = float(body.get("true_deg"))
+                rel = float(data["heading_deg"])
+            except Exception:
+                return jsonify({"ok": False, "error": "true_deg invalide"}), 400
+            if not (0.0 <= true_deg < 360.0):
+                return jsonify({"ok": False, "error": "true_deg hors 0-359"}), 400
+            key = _rb2_imu_session_key(data)
+            if key is None:
+                return jsonify({"ok": False, "error": "zéro IMU absent"}), 503
+            cal = {
+                "session": key,
+                "offset_deg": (true_deg - rel) % 360.0,
+                "set_at": time.time(),
+            }
+            tmp = RB2_IMU_NORTH_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cal, f)
+            os.replace(tmp, RB2_IMU_NORTH_FILE)
+
+    return jsonify({"ok": True, "north": rb2_imu_north_info(data)})
+
+# === RB2 CALER LE NORD - END ===
 
 
 @app.route("/imu_json")
@@ -4028,7 +4387,8 @@ def imu_json_status():
             "ok": True,
             "age_s": age_s,
             "file": imu_file,
-            "data": data
+            "data": data,
+            "north": rb2_imu_north_info(data),
         })
 
     except Exception as e:
@@ -4102,6 +4462,40 @@ def vl53l5cx_json_status():
             "ok": False,
             "error": str(e),
             "file": tof_file
+        })
+
+
+@app.route("/thermal_json")
+def thermal_json_status():
+    # Caméra thermique 80x62 (rb2_thermal_json.py / rb2-thermal-json.service)
+    thermal_file = "/tmp/rb2_thermal.json"
+
+    if not os.path.exists(thermal_file):
+        return jsonify({
+            "ok": False,
+            "error": "Fichier caméra thermique absent",
+            "file": thermal_file
+        })
+
+    try:
+        st = os.stat(thermal_file)
+        age_s = time.time() - st.st_mtime
+
+        with open(thermal_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        return jsonify({
+            "ok": True,
+            "age_s": age_s,
+            "file": thermal_file,
+            "data": data
+        })
+
+    except Exception as e:
+        return jsonify({
+            "ok": False,
+            "error": str(e),
+            "file": thermal_file
         })
 
 
@@ -12503,6 +12897,13 @@ def zero_captures_file(kind, filename):
 @app.route("/zero_captures_zip", methods=["POST"])
 def zero_captures_zip():
     data = request.get_json(silent=True) or {}
+    # Envoi par formulaire classique (voir downloadSelected) : liste en JSON
+    # dans le champ « files ».
+    if not data and request.form.get("files"):
+        try:
+            data = {"files": json.loads(request.form["files"])}
+        except Exception:
+            data = {}
     raw_json = json.dumps(data).encode("utf-8")
 
     try:
@@ -12515,19 +12916,35 @@ def zero_captures_zip():
                 "User-Agent": "RB2-terrain",
             },
         )
-        with urllib.request.urlopen(req, timeout=60.0) as r:
-            raw = r.read()
-            content_type = r.headers.get("Content-Type", "application/zip")
-            disp = r.headers.get("Content-Disposition", 'attachment; filename="rb2_captures_selection.zip"')
-
-        resp = Response(raw, mimetype=content_type)
-        resp.headers["Content-Disposition"] = disp
-        return resp
+        # Le Zero construit tout le zip avant d'envoyer le 1er octet : avec
+        # plusieurs centaines de Mo de vidéos, 60 s ne suffisaient pas (502).
+        # On attend jusqu'à 10 min et on relaie en flux, sans tout charger en RAM.
+        r = urllib.request.urlopen(req, timeout=600.0)
     except urllib.error.HTTPError as e:
         err = e.read().decode("utf-8", errors="replace")
         return jsonify({"ok": False, "error": err}), e.code
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 502
+
+    content_type = r.headers.get("Content-Type", "application/zip")
+    disp = r.headers.get("Content-Disposition", 'attachment; filename="rb2_captures_selection.zip"')
+    length = r.headers.get("Content-Length")
+
+    def generate():
+        try:
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            r.close()
+
+    resp = Response(generate(), mimetype=content_type)
+    resp.headers["Content-Disposition"] = disp
+    if length:
+        resp.headers["Content-Length"] = length
+    return resp
 
 
 @app.route("/zero_captures_delete", methods=["POST"])
@@ -12699,35 +13116,50 @@ function selectedFiles() {
   return files;
 }
 
-async function downloadSelected() {
+function downloadSelected() {
   const files = selectedFiles();
   if (!files.length) {
     alert("Aucun fichier coché.");
     return;
   }
 
-  setStatus("Préparation du ZIP...");
-  const r = await fetch("/zero_captures_zip", {
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({files})
-  });
-
-  if (!r.ok) {
-    const txt = await r.text();
-    setStatus("Erreur ZIP");
-    alert(txt);
-    return;
+  // Formulaire classique soumis PENDANT le clic : Chrome le traite comme un
+  // téléchargement demandé par l'utilisateur (pas de blocage « téléchargement
+  // automatique »), l'écrit directement sur le disque au fur et à mesure
+  // (pas tout en mémoire) et affiche la progression dans sa barre.
+  let frame = document.getElementById("zipFrame");
+  if (!frame) {
+    frame = document.createElement("iframe");
+    frame.id = "zipFrame";
+    frame.name = "zipFrame";
+    frame.style.display = "none";
+    // « load » ne se déclenche que si la réponse est une page (= erreur),
+    // jamais pour un fichier téléchargé.
+    frame.addEventListener("load", () => {
+      let txt = "";
+      try { txt = frame.contentDocument.body.innerText || ""; } catch (e) {}
+      if (txt) {
+        setStatus("Erreur ZIP");
+        alert(txt);
+      }
+    });
+    document.body.appendChild(frame);
   }
 
-  const blob = await r.blob();
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "rb2_captures_selection.zip";
-  document.body.appendChild(a);
-  a.click();
-  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-  setStatus("Téléchargement lancé.");
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = "/zero_captures_zip";
+  form.target = "zipFrame";
+  const input = document.createElement("input");
+  input.type = "hidden";
+  input.name = "files";
+  input.value = JSON.stringify(files);
+  form.appendChild(input);
+  document.body.appendChild(form);
+  form.submit();
+  form.remove();
+
+  setStatus("Téléchargement lancé : suivez la progression dans la barre de téléchargements de Chrome.");
 }
 
 async function deleteSelected() {
@@ -14395,6 +14827,16 @@ LIDAR_DRIVE2_BARS_CSS = r"""
         border-color: #ff5555 !important;
       }
 
+      .ld2-btn.ld2-slam-on {
+        background: #12a443 !important;
+        border-color: #66ff99 !important;
+      }
+
+      .ld2-btn.ld2-slam-starting {
+        background: #b58900 !important;
+        border-color: #ffd75e !important;
+      }
+
       .ld2-btn.ld2-okflash {
         outline: 2px solid #66ff99;
       }
@@ -14419,10 +14861,9 @@ LIDAR_DRIVE2_BARS_HTML = r"""
         <div class="ld2-bars" id="ld2Bars">
           <div class="ld2-row slam">
             <div class="ld2-label">SLAM / CARTE</div>
-            <button class="ld2-btn ld2-green"  onclick="ld2Post('/slam_start', this, 'DÉMARRÉ')">DÉMARRER</button>
-            <button class="ld2-btn ld2-blue"   onclick="ld2Post('/slam_save_map', this, 'SAUVÉ')">SAUVEG.</button>
+            <button class="ld2-btn ld2-green"  id="ld2SlamStartBtn" onclick="ld2SlamStart(this)">DÉMARRER</button>
+            <button class="ld2-btn ld2-brown"  onclick="ld2SlamStop(this)">ARRÊTER</button>
             <button class="ld2-btn ld2-purple" onclick="ld2DownloadPng(this)">TÉLÉCH. PNG</button>
-            <button class="ld2-btn ld2-brown"  onclick="ld2Post('/slam_stop', this, 'ARRÊTÉ')">ARRÊTER</button>
             <button class="ld2-btn ld2-orange" onclick="ld2Post('/zero_photo', this, 'PHOTO OK')">PHOTO</button>
             <button class="ld2-btn ld2-gray"   onclick="ld2Post('/zero_video_toggle', this, 'VIDÉO OK')">VIDÉO</button>
             <button class="ld2-btn ld2-green"  onclick="ld2Recup(this)">RÉCUP</button>
@@ -14486,7 +14927,7 @@ async function ld2Post(url, btn, okText) {
 
     if (!r.ok || (j && j.ok === false)) {
       alert(
-        "Commande refusée: " + url + "\\n" +
+        "Commande refusée: " + url + "\n" +
         ((j && (j.error || j.message)) || ("HTTP " + r.status))
       );
       return null;
@@ -14498,7 +14939,7 @@ async function ld2Post(url, btn, okText) {
     return j || {ok: true};
 
   } catch(e) {
-    alert("Erreur commande: " + url + "\\n" + e);
+    alert("Erreur commande: " + url + "\n" + e);
     return null;
 
   } finally {
@@ -14506,14 +14947,213 @@ async function ld2Post(url, btn, okText) {
   }
 }
 
-function ld2DownloadPng(btn) {
-  ld2Flash(btn, "PNG...", 900);
+// Sauvegarde la carte SLAM en cours (/slam_save_map).
+// Renvoie {ok, error}. quiet=true : pas d'alerte, l'appelant décide.
+// Le texte du bouton est géré ici (pas ld2Post) : la sauvegarde prend 10-30 s.
+async function ld2SlamSaveNow(btn, busyText, quiet) {
+  const old = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = busyText || "SAUVEG…";
+  }
+
+  try {
+    const r = await fetch("/slam_save_map", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: "{}",
+      cache: "no-store"
+    });
+    let j = null;
+    try { j = await r.json(); } catch(e) {}
+
+    if (!r.ok || !j || j.ok !== true) {
+      const error = (j && (j.error || j.save_stderr)) || ("HTTP " + r.status);
+      if (!quiet) alert("Sauvegarde de la carte échouée\n" + error);
+      return {ok: false, error: String(error).trim()};
+    }
+    return {ok: true, error: ""};
+
+  } catch(e) {
+    if (!quiet) alert("Erreur sauvegarde carte\n" + e);
+    return {ok: false, error: String(e)};
+
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+}
+
+// TÉLÉCH. PNG : télécharge la dernière carte (ARRÊTER la sauvegarde
+// automatiquement). Si le SLAM tourne encore, sauvegarde d'abord la carte du
+// moment ; sinon, télécharge directement la dernière, sans question.
+async function ld2DownloadPng(btn) {
+  if (ld2SlamActive) {
+    await ld2SlamSaveNow(btn, "SAUVEG…", true);
+  }
+
+  let info = null;
+  try {
+    const r = await fetch("/slam_last_map_info", {cache: "no-store"});
+    info = await r.json();
+  } catch(e) {}
+
+  if (info && info.exists === false) {
+    alert("Aucune carte encore.\n\nDÉMARRER, faire rouler RB2, puis ARRÊTER.");
+    return;
+  }
+
+  const heure = (info && info.saved_at) ? info.saved_at.slice(-5) : "";
+  ld2Flash(btn, heure ? "PNG " + heure : "PNG...", 1500);
   window.location.href = "/slam_download_png";
 }
 
 function ld2Recup(btn) {
   window.open("/captures", "_blank");
   return false;
+}
+
+// === SLAM / CARTE : le bouton DÉMARRER affiche l'état réel ===
+// /slam_start rend la main tout de suite (démarrage en arrière-plan, ~15 s),
+// donc on suit /slam_status : DÉMARRER (arrêté) -> SLAM EN COURS… -> SLAM ACTIF.
+// /slam_status interroge ROS (~3 s) : une seule requête à la fois, poll lent
+// au repos, plus rapide pendant un démarrage.
+const LD2_SLAM_POLL_MS = 5000;
+const LD2_SLAM_POLL_FAST_MS = 2000;
+const LD2_SLAM_START_TIMEOUT_MS = 90000;
+let ld2SlamStartingSince = 0;
+let ld2SlamActive = false;
+let ld2SlamBusy = false;
+let ld2SlamTimer = null;
+
+function ld2SlamPaint(state, title) {
+  const btn = document.getElementById("ld2SlamStartBtn");
+  if (!btn) return;
+
+  const labels = {
+    active: "SLAM ACTIF",
+    starting: "SLAM EN COURS…",
+    stopped: "DÉMARRER",
+    failed: "ÉCHEC SLAM",
+    unknown: "SLAM ?"
+  };
+
+  btn.textContent = labels[state] || "SLAM ?";
+  btn.title = title || "";
+  btn.classList.toggle("ld2-slam-on", state === "active");
+  btn.classList.toggle("ld2-slam-starting", state === "starting");
+}
+
+function ld2SlamSchedule(ms) {
+  clearTimeout(ld2SlamTimer);
+  ld2SlamTimer = setTimeout(ld2SlamRefresh, ms);
+}
+
+async function ld2SlamRefresh() {
+  if (ld2SlamBusy) return;
+  ld2SlamBusy = true;
+
+  try {
+    const r = await fetch("/slam_status", {cache: "no-store"});
+    const j = await r.json();
+    // Commande ros2 expirée (124) : réponse non fiable, on garde l'état affiché.
+    if (j && (j.lifecycle_returncode === 124 || j.topics_returncode === 124)) {
+      const btn = document.getElementById("ld2SlamStartBtn");
+      if (btn) btn.title = "Statut SLAM lent (ROS occupé), état précédent conservé";
+      return;
+    }
+    ld2SlamActive = !!(j && j.slam_ready);
+
+    if (ld2SlamActive) {
+      ld2SlamStartingSince = 0;
+      ld2SlamPaint("active", "SLAM prêt : slam_toolbox actif et /map publiée");
+    } else if (ld2SlamStartingSince) {
+      if (Date.now() - ld2SlamStartingSince > LD2_SLAM_START_TIMEOUT_MS) {
+        ld2SlamStartingSince = 0;
+        ld2SlamPaint("failed",
+          "Le SLAM n'est pas devenu actif en 90 s (lifecycle : " +
+          ((j && j.lifecycle) || "?") + "). Voir /tmp/rb2_slam_start_bg.log");
+      } else {
+        ld2SlamPaint("starting", "Démarrage en cours, lifecycle : " + ((j && j.lifecycle) || "?"));
+      }
+    } else {
+      const btn = document.getElementById("ld2SlamStartBtn");
+      // ÉCHEC SLAM reste affiché jusqu'au prochain clic ou démarrage réel.
+      if (!(btn && btn.textContent === "ÉCHEC SLAM")) {
+        ld2SlamPaint("stopped", "SLAM arrêté");
+      }
+    }
+  } catch(e) {
+    ld2SlamPaint("unknown", "Statut SLAM inaccessible");
+  } finally {
+    ld2SlamBusy = false;
+    ld2SlamSchedule(ld2SlamStartingSince ? LD2_SLAM_POLL_FAST_MS : LD2_SLAM_POLL_MS);
+  }
+}
+
+async function ld2SlamStart(btn) {
+  if (ld2SlamActive) {
+    ld2Flash(btn, "DÉJÀ ACTIF", 1000);
+    return;
+  }
+  if (ld2SlamStartingSince) return;
+
+  // Peindre AVANT ld2Post : son flash restaure le texte d'avant au bout d'1 s.
+  ld2SlamPaint("starting", "Démarrage lancé");
+  const j = await ld2Post("/slam_start", btn, "SLAM EN COURS…");
+  if (!j) {
+    ld2SlamPaint("stopped", "Démarrage refusé");
+    return;
+  }
+
+  ld2SlamStartingSince = Date.now();
+  ld2SlamSchedule(LD2_SLAM_POLL_FAST_MS);
+}
+
+// ARRÊTER : le serveur (/slam_stop) sauvegarde lui-même la carte avant
+// d'arrêter. La page ne fait qu'afficher le résultat (10-30 s).
+async function ld2SlamStop(btn) {
+  const old = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "SAUVEG…";
+  }
+
+  let j = null;
+  try {
+    const r = await fetch("/slam_stop", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: "{}",
+      cache: "no-store"
+    });
+    try { j = await r.json(); } catch(e) {}
+    if (!r.ok || !j || j.ok !== true) {
+      alert("Arrêt SLAM refusé\n" + ((j && (j.stderr || j.error)) || ("HTTP " + r.status)));
+      return;
+    }
+  } catch(e) {
+    alert("Erreur arrêt SLAM\n" + e);
+    return;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+
+  if (j.saved) {
+    ld2Flash(btn, "CARTE OK", 2000);
+  } else if (j.save_error !== "SLAM déjà arrêté") {
+    alert("SLAM arrêté, mais la carte n'a pas pu être sauvegardée :\n" + j.save_error);
+  }
+
+  ld2SlamStartingSince = 0;
+  ld2SlamActive = false;
+  ld2SlamPaint("stopped", "SLAM arrêté");
+  ld2SlamSchedule(1500);
 }
 
 async function ld2RefreshTrace() {
@@ -14554,7 +15194,7 @@ async function ld2Retour(btn) {
     return;
   }
 
-  if (!confirm("Démarrer RETOUR sur la dernière trace ?\\n\\nGardez STOP à portée.")) return;
+  if (!confirm("Démarrer RETOUR sur la dernière trace ?\n\nGardez STOP à portée.")) return;
 
   await ld2Post("/trace_return_forward_start", btn, "RETOUR");
 }
@@ -14562,6 +15202,7 @@ async function ld2Retour(btn) {
 document.addEventListener("DOMContentLoaded", function() {
   ld2RefreshTrace();
   setInterval(ld2RefreshTrace, 1500);
+  ld2SlamRefresh();
 });
 
 // === RB2 LIDAR_DRIVE2 : compteur de distance parcourue (serveur) ===
@@ -14596,7 +15237,7 @@ async function ld2OdoRefresh() {
 }
 
 async function ld2OdoReset() {
-  if (!confirm("Remettre le trajet à zéro ?\\n(le total cumulatif n'est pas affecté)")) return;
+  if (!confirm("Remettre le trajet à zéro ?\n(le total cumulatif n'est pas affecté)")) return;
 
   try {
     await fetch("/odometre_trip_reset", { method: "POST", cache: "no-store" });
@@ -16234,29 +16875,42 @@ def rb2_ros_cmd(cmd, timeout=8):
     """Exécute une commande ROS 2 sans jamais faire planter Flask.
     Retourne toujours un objet compatible subprocess.CompletedProcess.
     """
+    import os
+    import signal
     import subprocess
+    args = [
+        "bash",
+        "-lc",
+        "source /opt/ros/jazzy/setup.bash && "
+        "source /home/rj/rb2_ros2_ws/install/setup.bash && "
+        + cmd,
+    ]
     try:
-        return subprocess.run(
-            [
-                "bash",
-                "-lc",
-                "source /opt/ros/jazzy/setup.bash && "
-                "source /home/rj/rb2_ros2_ws/install/setup.bash && "
-                + cmd,
-            ],
+        # Groupe de processus à part : au timeout, subprocess.run ne tuait que
+        # bash et laissait des « ros2 lifecycle get » orphelins bloqués, qui
+        # chargeaient ROS et bloquaient rb2-slam-start-bg.
+        proc = subprocess.Popen(
+            args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
-            check=False,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as e:
-        return subprocess.CompletedProcess(
-            args=e.cmd,
-            returncode=124,
-            stdout=e.stdout or "",
-            stderr=(e.stderr or "") + f"\nTIMEOUT après {timeout} s: {cmd}",
-        )
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+            out, err = proc.communicate()
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=124,
+                stdout=out or "",
+                stderr=(err or "") + f"\nTIMEOUT après {timeout} s: {cmd}",
+            )
+        return subprocess.CompletedProcess(args=args, returncode=proc.returncode, stdout=out, stderr=err)
     except Exception as e:
         return subprocess.CompletedProcess(
             args=cmd,
@@ -16851,7 +17505,37 @@ def slam_start():
 
 @app.route("/slam_stop", methods=["POST"])
 def slam_stop():
+    """Arrête le SLAM en sauvegardant AUTOMATIQUEMENT la carte d'abord.
+
+    Comme une vidéo qui s'enregistre à l'arrêt : la carte est en mémoire dans
+    slam_toolbox et serait perdue. Fait côté serveur pour ne dépendre d'aucun
+    état de la page. La carte est sauvegardée avant l'arrêt, même si la
+    sauvegarde échoue (raison renvoyée dans save_error).
+    """
     import subprocess
+
+    service = subprocess.run(
+        ["systemctl", "is-active", "--quiet", "rb2-slam.service"],
+        timeout=5,
+        check=False,
+    )
+    saved = False
+    png = None
+    save_error = ""
+    if service.returncode == 0:
+        try:
+            resp = slam_save_map()
+            if isinstance(resp, tuple):
+                resp = resp[0]
+            data = resp.get_json(silent=True) or {}
+            saved = data.get("ok") is True
+            png = data.get("png")
+            if not saved:
+                save_error = str(data.get("error") or data.get("save_stderr") or "échec inconnu").strip()
+        except Exception as e:
+            save_error = f"exception: {e}"
+    else:
+        save_error = "SLAM déjà arrêté"
 
     r = subprocess.run(
         ["sudo", "-n", "systemctl", "stop", "rb2-slam.service"],
@@ -16864,6 +17548,9 @@ def slam_stop():
 
     return jsonify({
         "ok": r.returncode == 0,
+        "saved": saved,
+        "png": png,
+        "save_error": save_error,
         "stdout": r.stdout,
         "stderr": r.stderr,
     })
@@ -16956,6 +17643,47 @@ def slam_save_map():
     })
 
 
+def _rb2_last_map_png():
+    """Dernière carte PNG sauvegardée (marqueur, sinon la plus récente), ou None."""
+    from pathlib import Path
+
+    map_dir = Path("/home/rj/rb2_maps")
+    for marker in (map_dir / "rb2_last_map_png.txt", Path("/tmp/rb2_last_map_png.txt")):
+        try:
+            if marker.exists():
+                candidate = Path(marker.read_text(encoding="utf-8").strip())
+                if candidate.exists() and candidate.suffix.lower() == ".png":
+                    return candidate
+        except Exception:
+            pass
+
+    candidates = sorted(
+        map_dir.glob("*.png"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    ) if map_dir.exists() else []
+    return candidates[0] if candidates else None
+
+
+@app.route("/slam_last_map_info", methods=["GET"])
+def slam_last_map_info():
+    """Nom et date de la carte que TÉLÉCH. PNG enverrait."""
+    import time
+
+    png = _rb2_last_map_png()
+    if png is None:
+        return jsonify({"ok": True, "exists": False})
+
+    mtime = png.stat().st_mtime
+    return jsonify({
+        "ok": True,
+        "exists": True,
+        "name": png.name,
+        "saved_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)),
+        "age_s": int(time.time() - mtime),
+    })
+
+
 @app.route("/slam_download_png", methods=["GET"])
 def slam_download_png():
     from pathlib import Path
@@ -16965,27 +17693,7 @@ def slam_download_png():
     marker_perm = map_dir / "rb2_last_map_png.txt"
     marker_tmp = Path("/tmp/rb2_last_map_png.txt")
 
-    png = None
-    for marker in (marker_perm, marker_tmp):
-        try:
-            if marker.exists():
-                marker_text = marker.read_text(encoding="utf-8").strip()
-                if marker_text:
-                    candidate = Path(marker_text)
-                    if candidate.exists() and candidate.suffix.lower() == ".png":
-                        png = candidate
-                        break
-        except Exception:
-            pass
-
-    if png is None:
-        candidates = sorted(
-            map_dir.glob("*.png"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        ) if map_dir.exists() else []
-        if candidates:
-            png = candidates[0]
+    png = _rb2_last_map_png()
 
     if png is None or not png.exists():
         return jsonify({
@@ -17848,6 +18556,32 @@ def rb2_terrain4_page():
     response = Response(html, mimetype="text/html")
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     response.headers["X-RB2-Page"] = "terrain4-standalone"
+    return response
+
+
+# Caméra thermique : page autonome (fenêtre séparée ouverte par le bouton
+# THERMIQUE de terrain4). Données : /thermal_json.
+RB2_THERMIQUE_HTML_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "thermique.html",
+)
+
+
+@app.route("/thermique")
+def rb2_thermique_page():
+    try:
+        with open(RB2_THERMIQUE_HTML_PATH, "r", encoding="utf-8") as source:
+            html = source.read()
+    except OSError as exc:
+        return Response(
+            "Page thermique indisponible : " + str(exc),
+            status=500,
+            mimetype="text/plain",
+        )
+
+    response = Response(html, mimetype="text/html")
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    response.headers["X-RB2-Page"] = "thermique"
     return response
 
 

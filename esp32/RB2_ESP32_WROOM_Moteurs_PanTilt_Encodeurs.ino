@@ -29,7 +29,7 @@
     status       -> état complet
     help         -> aide
 
-    center       -> pan 90 / tilt 90
+    center       -> pan 95 / tilt 90
     p90          -> pan à 90
     p120         -> pan à 120
     t90          -> tilt à 90
@@ -90,7 +90,7 @@ const int PAN_MAX = 140;
 const int TILT_MIN = 68;
 const int TILT_MAX = 145;
 
-int panPos = 90;
+int panPos = 95;   // centre réel calibré (= bouton CENTRE, p95)
 int tiltPos = 90;
 
 Servo panServo;
@@ -232,7 +232,7 @@ void setTilt(int value) {
 
 void centerPanTilt() {
   Serial.println("Centrage pan-tilt...");
-  setPan(90);
+  setPan(95);  // 95 = droit devant (calibré 2026-06-20, identique au bouton CENTRE)
   delay(250);
   setTilt(90);
 }
@@ -561,7 +561,7 @@ void printHelp() {
   Serial.println("status      -> etat complet");
   Serial.println("help        -> aide");
   Serial.println();
-  Serial.println("center      -> pan 90 / tilt 90");
+  Serial.println("center      -> pan 95 / tilt 90");
   Serial.println("p90         -> pan a 90");
   Serial.println("p120        -> pan a 120");
   Serial.println("t90         -> tilt a 90");

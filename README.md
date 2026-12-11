@@ -2,7 +2,7 @@
 
 Dépôt de restauration et de maintenance du robot RB2.
 
-RB2 est un robot d'inspection d'espaces restreints basé sur un Raspberry Pi 5, ROS 2, un ESP32 pour les moteurs, le pan-tilt et les encodeurs, un LIDAR LD19 et une caméra Zero 2 W.
+RB2 est un robot d'inspection d'espaces restreints basé sur un Raspberry Pi 5, ROS 2, un ESP32 pour les moteurs, le pan-tilt et les encodeurs, un LIDAR LD19, une caméra Zero 2 W et une caméra thermique Waveshare 80×62 (depuis le 8 décembre 2026).
 
 ## État actuel
 
@@ -24,6 +24,7 @@ Cette branche de nettoyage conserve l'état de production nettoyé du dépôt.
 - LIDAR JSON : `opt/rb2/rb2_lidar_json.py`
 - LIDAR carte JSON : `opt/rb2/rb2_lidar_map_json.py`
 - IMU JSON : `opt/rb2/rb2_imu_json.py`
+- Caméra thermique : page `/thermique` (bouton THERMIQUE de `/terrain4`), lecteur `opt/rb2/rb2_thermal_json.py`, service `rb2-thermal-json`
 - Caméra USB : `opt/rb2/rb2_usb_camera.py`
 - Retour Wi-Fi : `opt/rb2/rb2_wifi_dual_loss_return.py`
 - Firmware ESP32 : `esp32/RB2_ESP32_WROOM_Moteurs_PanTilt_Encodeurs.ino`
@@ -37,6 +38,7 @@ Documents importants dans `docs/` :
 - `NETTOYAGE_CODEX_20260626.md` : notes de nettoyage prudent du dépôt.
 - `VALIDATION_2026-06-20_*` : validations terrain et état stable.
 - `CONFIG_ZERO_CAM.md` : configuration caméra Zero.
+- `CAMERA_THERMIQUE.md` : caméra thermique Waveshare 80×62 (câblage RB2, service, page `/thermique`).
 - `TERRAIN4.md` : page terrain autonome `/terrain4`, historique des correctifs et scripts d'installation.
 
 ## Maintenance

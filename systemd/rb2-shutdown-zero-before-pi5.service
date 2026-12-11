@@ -4,6 +4,9 @@ DefaultDependencies=no
 After=network-online.target
 Wants=network-online.target
 Before=shutdown.target reboot.target halt.target poweroff.target
+# Indispensable avec DefaultDependencies=no : sans Conflicts, systemd n'arrête jamais
+# l'unité à l'extinction et ExecStop ne s'exécute pas.
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
